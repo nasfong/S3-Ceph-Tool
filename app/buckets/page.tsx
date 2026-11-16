@@ -1,10 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useRouter } from "next/navigation";
-import { S3Bucket, S3Credentials } from "@/lib/types";
-import { getHeaders } from "@/lib/session";
-import { ENV } from "@/lib/env";
+import { S3Bucket } from "@/lib/types";
+import { useBucketsQuery, useSetBucketAclMutation } from "@/lib/s3-api";
+import { Constants } from "@/constants/constants";
 import { useAuth } from "@/context/AuthProvider";
 import { Breadcrumbs } from "../components/layout/Breadcrumbs";
 import { BucketGrid } from "../components/buckets/BucketGrid";
@@ -14,104 +14,29 @@ import { DeleteBucketModal } from "../components/buckets/DeleteBucketModal";
 export default function BucketsPage() {
   const router = useRouter();
   const { credentials } = useAuth();
-  const [buckets, setBuckets] = useState<S3Bucket[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [updatingAcl, setUpdatingAcl] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [deletingBucket, setDeletingBucket] = useState<S3Bucket | null>(null);
 
-  useEffect(() => {
-    // Fetch buckets if S3 credentials exist
-    if (credentials) {
-      fetchBucketsAndAcls(credentials);
-    }
-  }, [credentials]);
+  const bucketsQuery = useBucketsQuery(credentials);
+  const buckets = bucketsQuery.data ?? [];
+  const aclMutation = useSetBucketAclMutation(credentials);
+  const updatingAcl = aclMutation.isPending ? aclMutation.variables.bucket : null;
 
-  const fetchBucketsAndAcls = async (creds: S3Credentials) => {
-    try {
-      setLoading(true);
-      setError(null);
-      const res = await fetch("/api/s3/buckets", {
-        headers: getHeaders(creds),
-      });
-
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || "Failed to fetch buckets");
-      }
-
-      const data = await res.json();
-      const bucketsWithAcls = await Promise.all(
-        (data.buckets || []).map(async (bucket: S3Bucket) => {
-          try {
-            const aclRes = await fetch(`/api/s3/acl?bucket=${encodeURIComponent(bucket.Name)}`, {
-              headers: getHeaders(creds),
-            });
-            if (aclRes.ok) {
-              const aclData = await aclRes.json();
-              return { ...bucket, isPublic: aclData.isPublic };
-            }
-          } catch (err) {
-            console.error(`Failed to fetch ACL for ${bucket.Name}:`, err);
-          }
-          return bucket;
-        })
-      );
-      setBuckets(bucketsWithAcls);
-    } catch (err) {
-      console.log("err",err)
-      setError(err instanceof Error ? err.message : "Unknown error");
-    } finally {
-      setLoading(false);
-    }
-  };
+  // A failed ACL change outranks the list error; dismissed by the next attempt.
+  const error = aclMutation.error?.message ?? bucketsQuery.error?.message ?? null;
 
   const handleSelectBucket = (bucketName: string) => {
     router.push(`/buckets/${encodeURIComponent(bucketName)}`);
   };
 
-  const handleBucketAclToggle = async (bucketName: string) => {
-    if (!credentials) return;
-
-    try {
-      setUpdatingAcl(bucketName);
-      setError(null);
-      const bucket = buckets.find((b) => b.Name === bucketName);
-      const currentIsPublic = bucket?.isPublic || false;
-      const newIsPublic = !currentIsPublic;
-
-      const res = await fetch("/api/s3/acl", {
-        method: "PUT",
-        headers: {
-          ...getHeaders(credentials),
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          bucket: bucketName,
-          isPublic: newIsPublic,
-        }),
-      });
-
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || data.details || "Failed to update bucket ACL");
-      }
-
-      setBuckets((prev) =>
-        prev.map((b) =>
-          b.Name === bucketName ? { ...b, isPublic: newIsPublic } : b
-        )
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unknown error");
-    } finally {
-      setUpdatingAcl(null);
-    }
+  const handleBucketAclToggle = (bucketName: string) => {
+    // One mutation instance: a second toggle would orphan the first's state.
+    if (aclMutation.isPending) return;
+    const bucket = buckets.find((b) => b.Name === bucketName);
+    aclMutation.mutate({ bucket: bucketName, isPublic: !(bucket?.isPublic || false) });
   };
 
   const handleBucketCreated = () => {
-    fetchBucketsAndAcls(credentials!);
     setShowCreateModal(false);
   };
 
@@ -135,7 +60,7 @@ export default function BucketsPage() {
           <p className="text-[11px] uppercase tracking-[0.08em] text-muted">Storage</p>
           <h1 className="text-3xl font-semibold text-primary">Buckets</h1>
         </div>
-        {ENV.ENABLE_CREATE_BUCKET && (
+        {Constants.ENABLE_CREATE_BUCKET && (
           <div className="flex gap-2">
             <button
               onClick={() => setShowCreateModal(true)}
@@ -147,7 +72,7 @@ export default function BucketsPage() {
         )}
       </div>
 
-      {loading ? (
+      {bucketsQuery.isLoading ? (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
           {Array.from({ length: 6 }).map((_, index) => (
             <div
@@ -167,7 +92,7 @@ export default function BucketsPage() {
       ) : buckets.length === 0 ? (
         <div className="rounded-xl border border-hairline bg-surface px-6 py-12 text-center">
           <p className="text-sm text-muted">
-            {ENV.ENABLE_CREATE_BUCKET
+            {Constants.ENABLE_CREATE_BUCKET
               ? "No buckets yet. Create one to get started."
               : "No buckets available."}
           </p>
@@ -178,13 +103,13 @@ export default function BucketsPage() {
           updatingAcl={updatingAcl}
           onSelect={handleSelectBucket}
           onAclToggle={
-            ENV.ENABLE_BUCKET_ACL_TOGGLE ? handleBucketAclToggle : undefined
+            Constants.ENABLE_BUCKET_ACL_TOGGLE ? handleBucketAclToggle : undefined
           }
-          onDelete={ENV.ENABLE_DELETE_BUCKET ? setDeletingBucket : undefined}
+          onDelete={Constants.ENABLE_DELETE_BUCKET ? setDeletingBucket : undefined}
         />
       )}
 
-      {ENV.ENABLE_CREATE_BUCKET && (
+      {Constants.ENABLE_CREATE_BUCKET && (
         <CreateBucketModal
           open={showCreateModal}
           onClose={() => setShowCreateModal(false)}
@@ -199,10 +124,7 @@ export default function BucketsPage() {
           bucket={deletingBucket}
           credentials={credentials}
           onClose={() => setDeletingBucket(null)}
-          onDeleted={(name) => {
-            setBuckets((prev) => prev.filter((b) => b.Name !== name));
-            setDeletingBucket(null);
-          }}
+          onDeleted={() => setDeletingBucket(null)}
         />
       )}
     </>

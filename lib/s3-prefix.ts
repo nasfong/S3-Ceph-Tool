@@ -38,6 +38,58 @@ export function normalizePrefix(prefix: string | null | undefined): string {
 }
 
 /**
+ * The bucket page's prefix for a `?prefix=` URL value. This is also the prefix
+ * in the file-list query key, so everything that builds that key must go
+ * through here to hit the same cache entry.
+ */
+export function toPagePrefix(raw: string | null | undefined): string {
+  if (!raw) return "";
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * The S3 key prefix for a page prefix: each segment is URL-encoded, the way
+ * uploads and folders are stored. "a b/c/" → "a%20b/c/"
+ */
+export function toS3Prefix(pagePrefix: string): string {
+  const parts = pagePrefix.split("/").filter(Boolean);
+  return parts.length ? `${parts.map(encodeURIComponent).join("/")}/` : "";
+}
+
+/** Zero-byte ".keep" files are how folders used to be created; they aren't shown. */
+export function isLegacyFolderMarker(key: string, size: number): boolean {
+  return size === 0 && (key === ".keep" || key.endsWith("/.keep"));
+}
+
+/** The page prefix opened by clicking a folder row (its S3 key, e.g. "a%20b/"). */
+export function folderPagePrefix(folderKey: string): string {
+  return toPagePrefix(normalizePrefix(folderKey));
+}
+
+/** The page prefix of the folder that contains an object or folder key. */
+export function parentPagePrefix(key: string): string {
+  const trimmed = key.replace(/\/+$/, "");
+  const slash = trimmed.lastIndexOf("/");
+  return slash === -1 ? "" : toPagePrefix(trimmed.slice(0, slash + 1));
+}
+
+/**
+ * A prefix and every folder above it, deepest first.
+ * "a/b/" → ["a/b/", "a/", ""]
+ */
+export function prefixAndAncestors(prefix: string): string[] {
+  const parts = prefix.split("/").filter(Boolean);
+  const result: string[] = [];
+  for (let n = parts.length; n > 0; n--) result.push(parts.slice(0, n).join("/") + "/");
+  result.push("");
+  return result;
+}
+
+/**
  * Build S3 path from bucket and prefix
  * Returns the full object key prefix for API calls
  * 

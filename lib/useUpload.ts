@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { encodeS3Component, normalizePrefix } from "./s3-prefix";
 import { S3Credentials, UploadItem, UploadStatus } from "./types";
 import { setUploadHeaders } from "./upload-header";
@@ -10,8 +10,14 @@ export function useUpload(
   bucket: string,
   prefix: string,
   credentials: S3Credentials,
+  /** Called once after a batch finishes, if at least one file was stored. */
+  onBatchComplete?: () => void,
 ) {
   const [items, setItems] = useState<UploadItem[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const runningRef = useRef(false);
+  // Queued items cancelled or removed mid-batch, so their worker skips them.
+  const skippedRef = useRef(new Set<string>());
 
   // Patch a single item by id (merges partial updates)
   const updateItem = useCallback((id: string, updates: Partial<UploadItem>) => {
@@ -52,7 +58,6 @@ export function useUpload(
           .join("/");
 
         const key = encodedPrefix + encodedPath;
-        console.log({ relativePath, encodedPath, key });
         return {
           id: crypto.randomUUID(),
           file,
@@ -61,7 +66,6 @@ export function useUpload(
           progress: 0,
         };
       });
-      console.log("Adding files to upload queue:", newItems);
       setItems((prev) => [...prev, ...newItems]);
     },
     [prefix],
@@ -72,7 +76,8 @@ export function useUpload(
     async (item: UploadItem) => {
       updateItem(item.id, { status: "uploading", progress: 0 });
 
-      await new Promise<void>((resolve, reject) => {
+      // Resolves true when stored, false when cancelled; rejects on failure.
+      return new Promise<boolean>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         const abort = new AbortController();
 
@@ -94,7 +99,7 @@ export function useUpload(
         xhr.addEventListener("load", () => {
           if (xhr.status >= 200 && xhr.status < 300) {
             updateItem(item.id, { status: "done", progress: 100 });
-            resolve();
+            resolve(true);
           } else {
             const msg = tryParseError(xhr.responseText) ?? `HTTP ${xhr.status}`;
             updateItem(item.id, { status: "error", error: msg });
@@ -109,7 +114,7 @@ export function useUpload(
 
         xhr.addEventListener("abort", () => {
           updateItem(item.id, { status: "cancelled", progress: 0 });
-          resolve(); // cancelled is not a failure
+          resolve(false); // cancelled is not a failure
         });
 
         // Wire AbortController → XHR abort
@@ -127,30 +132,58 @@ export function useUpload(
   );
 
   // ─── Start uploading all pending items (UPLOAD_CONCURRENCY at a time) ────────
+  // A worker pool rather than fixed chunks: a slow file doesn't hold back the
+  // next ones. The batch ends with one onBatchComplete call, not one per file.
   const startUpload = useCallback(async () => {
+    // Later items stay "pending" while the first ones upload, so without this
+    // a second click would start them a second time.
+    if (runningRef.current) return;
     const pending = items.filter((i) => i.status === "pending");
     if (pending.length === 0) return;
 
-    for (let i = 0; i < pending.length; i += UPLOAD_CONCURRENCY) {
-      const chunk = pending.slice(i, i + UPLOAD_CONCURRENCY);
-      console.log("chunk to upload:", chunk);
-      await Promise.allSettled(chunk.map(uploadOne));
+    runningRef.current = true;
+    setUploading(true);
+    let next = 0;
+    let uploaded = 0;
+    const worker = async () => {
+      while (next < pending.length) {
+        const item = pending[next++];
+        // Cancelled or removed while it waited in the queue.
+        if (skippedRef.current.has(item.id)) continue;
+        try {
+          if (await uploadOne(item)) uploaded++;
+        } catch {
+          // Already marked as an error on the item.
+        }
+      }
+    };
+
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(UPLOAD_CONCURRENCY, pending.length) }, worker),
+      );
+    } finally {
+      runningRef.current = false;
+      skippedRef.current.clear();
+      setUploading(false);
+      if (uploaded > 0) onBatchComplete?.();
     }
-  }, [items, uploadOne]);
+  }, [items, uploadOne, onBatchComplete]);
 
   // ─── Item management ─────────────────────────────────────────────────────────
   const cancel = useCallback(
     (id: string) => {
+      skippedRef.current.add(id);
       items.find((i) => i.id === id)?.abortController?.abort();
       updateItem(id, { status: "cancelled", progress: 0 });
     },
     [items, updateItem],
   );
 
-  const remove = useCallback(
-    (id: string) => setItems((p) => p.filter((i) => i.id !== id)),
-    [],
-  );
+  const remove = useCallback((id: string) => {
+    skippedRef.current.add(id);
+    setItems((p) => p.filter((i) => i.id !== id));
+  }, []);
   const clearDone = useCallback(
     () =>
       setItems((p) =>
@@ -174,6 +207,7 @@ export function useUpload(
 
   return {
     items,
+    uploading,
     addFiles,
     startUpload,
     cancel,

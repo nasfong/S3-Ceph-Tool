@@ -1,28 +1,38 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { LoginForm } from "./components/auth/LoginForm";
-import { useAuth } from "@/context/AuthProvider";
+import { UserService } from "@/lib/auth/auth";
+import { loadCredentials, saveCredentials } from "@/lib/session";
 import { S3Credentials } from "@/lib/types";
+
+// Public page: it only reads storage and never starts Keycloak. Keycloak sign-in
+// runs in the AuthGate around /buckets.
+type StoredSession = "unknown" | "signed-in" | "signed-out";
+
+const noSubscription = () => () => {};
+const readStoredSession = (): StoredSession =>
+  loadCredentials() || !UserService.isTokenExpired() ? "signed-in" : "signed-out";
 
 export default function HomePage() {
   const router = useRouter();
   const [showKeyForm, setShowKeyForm] = useState(false);
-  const { authenticated, loginWithKeycloak, loginWithCredentials } = useAuth();
+  // "unknown" on the server: storage can only be read in the browser.
+  const session = useSyncExternalStore(noSubscription, readStoredSession, () => "unknown" as const);
 
   useEffect(() => {
-    if (authenticated) {
-      router.replace("/buckets");
-    }
-  }, [router, authenticated]);
+    if (session === "signed-in") router.replace("/buckets");
+  }, [router, session]);
 
   const handleLoginSuccess = (creds: S3Credentials) => {
-    loginWithCredentials(creds);
+    saveCredentials(creds);
     router.push("/buckets");
   };
 
-  if (authenticated) {
+  const loginWithKeycloak = () => router.push("/buckets");
+
+  if (session !== "signed-out") {
     return null;
   }
 
@@ -81,7 +91,7 @@ export default function HomePage() {
                 onClick={loginWithKeycloak}
                 className="mt-8 flex w-full items-center justify-center gap-2 rounded-xl bg-linear-to-br from-[#1c75bc] to-[#3d93d6] px-4 py-2.5 text-sm font-semibold text-white transition-all duration-150 hover:-translate-y-px hover:brightness-110"
               >
-                Continue with Keycloak
+                Continue with SSO
               </button>
 
               <div className="my-6 flex items-center gap-4">

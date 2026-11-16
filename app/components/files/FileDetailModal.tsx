@@ -2,9 +2,10 @@
 
 import { useEffect, useState, useRef } from "react";
 import { S3Credentials, S3Object } from "@/lib/types";
-import { getHeaders } from "@/lib/session";
+import { useDeleteObjectMutation, usePresignedUrlQuery } from "@/lib/s3-api";
 import { formatSize, formatDate, getFileIcon } from "@/lib/format";
 import { ShareFileModal } from "./ShareFileModal";
+import { ConfirmDeleteModal } from "../common/ConfirmDeleteModal";
 
 type FileDetailModalProps = {
   file: S3Object;
@@ -162,12 +163,16 @@ export function FileDetailModal({
   onDeleted,
 }: FileDetailModalProps) {
   const [copied, setCopied] = useState(false);
-  const [deleting, setDeleting] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-  const [presignedUrl, setPresignedUrl] = useState<string | null>(null);
-  const [loadingPresign, setLoadingPresign] = useState(true);
-  const [presignError, setPresentError] = useState<string | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
+
+  const presign = usePresignedUrlQuery(bucket, file.Key, credentials);
+  const presignedUrl = presign.data ?? null;
+  const loadingPresign = presign.isLoading;
+  const presignError = presign.error?.message ?? null;
+
+  const deleteObject = useDeleteObjectMutation(credentials, bucket);
+  const deleting = deleteObject.isPending;
 
   const filename = file.Key.split("/").pop() || file.Key;
   const isImage = isImageFile(file.Key);
@@ -187,29 +192,6 @@ export function FileDetailModal({
     return () => document.removeEventListener("keydown", handleEscape);
   }, [onClose]);
 
-  useEffect(() => {
-    const generatePresignedUrl = async () => {
-      try {
-        setLoadingPresign(true);
-        setPresentError(null);
-        const res = await fetch(
-          `/api/s3/presign?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(file.Key)}&action=GetObject&expiresIn=3600`,
-          { headers: getHeaders(credentials) }
-        );
-        if (!res.ok) throw new Error("Failed to generate pre-signed URL");
-        const data = await res.json();
-        setPresignedUrl(data.url);
-      } catch (err) {
-        console.error("Failed to generate pre-signed URL:", err);
-        setPresentError(err instanceof Error ? err.message : "Failed to generate URL");
-      } finally {
-        setLoadingPresign(false);
-      }
-    };
-
-    generatePresignedUrl();
-  }, [bucket, file.Key, credentials]);
-
   const handleCopyUrl = async () => {
     if (!originUrl) return;
     try {
@@ -227,20 +209,20 @@ export function FileDetailModal({
   };
 
   const handleDelete = async () => {
+    if (deleting) return;
     try {
-      setDeleting(true);
-      const res = await fetch(
-        `/api/s3/object?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(file.Key)}`,
-        { method: "DELETE", headers: getHeaders(credentials) }
-      );
-      if (!res.ok) throw new Error("Failed to delete file");
+      // The row leaves the listing immediately; this resolves when S3 confirms.
+      await deleteObject.mutateAsync(file.Key);
       onDeleted?.();
       onClose();
-    } catch (err) {
-      console.error("Delete failed", err);
-    } finally {
-      setDeleting(false);
+    } catch {
+      // Shown in the confirm modal; the row is already restored.
     }
+  };
+
+  const closeDeleteConfirm = () => {
+    setShowDeleteConfirm(false);
+    deleteObject.reset();
   };
 
   return (
@@ -330,13 +312,6 @@ export function FileDetailModal({
             </div>
           </div>
 
-          {/* Delete confirmation banner */}
-          {showDeleteConfirm && (
-            <div className="mb-4 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-danger">
-              Are you sure? This action cannot be undone.
-            </div>
-          )}
-
           {/* Actions */}
           <div className="flex gap-2">
             <button
@@ -360,26 +335,24 @@ export function FileDetailModal({
             >
               🔗 Share
             </button>
-            {!showDeleteConfirm ? (
-              <button
-                onClick={() => setShowDeleteConfirm(true)}
-                className="flex-1 rounded-lg border border-red-400/30 px-3 py-2 text-xs font-medium text-danger transition-all duration-150 hover:border-red-400/60 hover:bg-red-500/10"
-              >
-                🗑️ Delete
-              </button>
-            ) : (
-              <button
-                onClick={handleDelete}
-                disabled={deleting}
-                className="flex-1 inline-flex items-center justify-center gap-1 rounded-lg bg-red-600 px-3 py-2 text-xs font-medium text-white transition-all duration-150 hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {deleting && (
-                  <span className="inline-block h-3 w-3 animate-spin rounded-full border border-hairline-strong border-t-white" />
-                )}
-                {deleting ? "Deleting…" : "Confirm Delete"}
-              </button>
-            )}
+            <button
+              onClick={() => setShowDeleteConfirm(true)}
+              className="flex-1 rounded-lg border border-red-400/30 px-3 py-2 text-xs font-medium text-danger transition-all duration-150 hover:border-red-400/60 hover:bg-red-500/10"
+            >
+              🗑️ Delete
+            </button>
           </div>
+
+          <ConfirmDeleteModal
+            open={showDeleteConfirm}
+            title={`Delete "${filename}"?`}
+            description="This file will be permanently deleted. This can't be undone."
+            itemCount={1}
+            pending={deleting}
+            error={deleteObject.error?.message}
+            onConfirm={handleDelete}
+            onCancel={closeDeleteConfirm}
+          />
 
           <ShareFileModal
             isOpen={shareOpen}

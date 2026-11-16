@@ -1,0 +1,148 @@
+# Changes
+
+Keycloak sign-in reworked to match the dashboard (app.web.cloud.sabay.com),
+faster and safer file operations, bounded upload memory, cross-tab cache sync,
+and config moved to `constants/constants.ts`. Builds on the TanStack Query
+refactor of the S3 data layer (`lib/s3-api.ts`) already in this branch.
+
+Checked: `tsc --noEmit`, `eslint .`, `next build` all pass;
+`npm audit --omit=dev` reports 0 vulnerabilities.
+
+
+## Authentication (Keycloak)
+
+Same model as the dashboard. Keycloak is used only to sign in: no refresh,
+no silent check-sso, no login iframe.
+
+- Tokens live only in localStorage (`token`, `refreshToken`) and are shared
+  by all tabs. Used until they expire or the gateway rejects them.
+- On load, a missing or expired token is cleared and a fresh sign-in starts.
+- Only `/buckets/**` is protected (`AuthGate` in `context/AuthProvider.tsx`).
+  `/` never touches Keycloak.
+- Keycloak config is loaded at runtime from `public/keycloak.json`
+  (production) or `public/keycloak-{env}.json` (testing, master), chosen by
+  `NEXT_PUBLIC_APP_ENV`.
+- Auth-looking gateway errors don't log out directly. Keycloak's userinfo
+  is asked first: logout only if it rejects the token, never on network
+  errors or 5xx. Same rules as the dashboard's Apollo error link
+  (`lib/auth/session-check.ts`).
+- Logout or an account switch in another tab is followed here (page
+  reloads to `/`).
+- Access-key sign-in is kept: `/` is still the chooser, and "Continue with
+  SSO" goes to `/buckets`, which starts the Keycloak sign-in.
+- The popup sign-in flow is removed (redirect only, like the dashboard).
+
+New: `lib/auth/auth.ts` (UserService), `lib/auth/config.ts`,
+`lib/auth/session-check.ts`.
+Removed: `lib/keycloak.ts`, `lib/keycloak-popup.ts`,
+`lib/keycloak-callback.ts`, `public/silent-check-sso.html`.
+
+The S3 account lookup (`getS3UserDetail`) is now a TanStack query
+(`useS3UserDetail`, key `['s3UserDetail']`): one request per page load
+instead of two under StrictMode, and none on client-side navigation. A
+gateway 5xx or network failure now shows the error screen (with Refresh)
+instead of "No S3 account".
+
+
+## Data and caching
+
+- The browser HTTP cache is no longer used for S3 API responses
+  (`Cache-Control: private, no-store`). React Query is the only cache.
+- Mutations (upload, delete, new folder, bucket create/delete/ACL)
+  invalidate the related queries in every open tab via BroadcastChannel
+  (`lib/cross-tab.ts`). Only query keys are sent, never credentials.
+- Create folder and all deletes update the list instantly (optimistic),
+  roll back on error, then refetch.
+
+
+## Files and folders
+
+- Folders are created as a zero-byte `name/` object (S3 convention). Old
+  `.keep` placeholders are hidden from listings. Empty folders still show.
+- Fixed: folders created inside a parent with special characters (e.g.
+  `my folder/`) were stored under the wrong key and never appeared.
+- Deleting is one request for any mix of files and folders: the server pages
+  through each folder and deletes in `DeleteObjects` batches of 1,000.
+  Fixed: bulk-deleting a selected folder used to delete only its marker,
+  leaving its contents.
+- One confirm modal for every delete (`ConfirmDeleteModal`): shows the item
+  count, disables Delete while pending, shows errors inline. Replaces
+  `window.confirm()` / `alert()`.
+- Folder rows: no size (S3 stores none), and no per-row delete button.
+  Folders are deleted by selecting them and using the bulk bar.
+- A folder's date is its newest real file (subfolders included). Markers and
+  `.keep` don't count, so an empty folder shows "—".
+
+
+## Uploads (memory)
+
+Still streamed end to end. The file is never held in memory whole.
+
+- Parts of 5 MiB (S3's minimum, growing only for files over ~48 GiB),
+  2 in flight per file: ~15 MiB of buffers per upload (was ~50 MiB).
+- At most 4 uploads stream at once per server process; the rest wait without
+  reading their body. Tunable with `UPLOAD_MAX_CONCURRENT`.
+- A cancelled upload aborts its S3 multipart upload immediately.
+- Tested with a mock S3: 600 MB file peak +112 MB RSS; 8 × 120 MB at once
+  peak +229 MB; with a slow S3, memory stays flat while the upload slows to
+  S3's pace.
+
+
+## Server
+
+- `lib/s3-client.ts`: one cached keep-alive S3 client per credential
+  (used by list, create-folder, delete-folder, object routes).
+- Those routes send a `Server-Timing: s3;dur=…` header, so DevTools shows
+  time spent in S3 separately from queueing.
+
+
+## Config
+
+- `lib/env.ts` → `constants/constants.ts`, in the same shape as the React
+  projects: `env`, `Constants`, `SERVICE_CODE_HEADER`. Reading order is
+  unchanged (runtime `window.__ENV__` from `/env.js`, then build-time
+  `process.env`). SSR-safe.
+- New variable `NEXT_PUBLIC_APP_ENV` (default `testing`). Removed
+  `NEXT_PUBLIC_KEYCLOAK_URL/REALM/CLIENT_ID`. Updated in `.env`,
+  `docker-compose.yml` and `docker-entrypoint.sh`.
+
+
+## Dependencies
+
+- Added `jwt-decode` ^4.0.0, `js-cookie` ^3.0.8, `@types/js-cookie` (dev).
+- `next` 16.2.6 → 16.4.6 and `eslint-config-next` 16.2.3 → 16.4.6: fixes 19
+  advisories, including 5 critical RCEs.
+- `js-cookie` 3.0.8 fixes GHSA-qjx8-664m-686j.
+- 8 moderate advisories remain in ESLint dev tooling only (not shipped).
+  npm's only fix is downgrading `eslint-config-next` to 15.
+
+
+## Deploy checklist
+
+- Set `NEXT_PUBLIC_APP_ENV` per environment (`production`, `master`,
+  `testing`).
+- Keycloak client `cloud_user`: public client, Standard Flow, PKCE S256.
+  - Valid Redirect URIs must cover `/buckets/*` for each environment and
+    `http://localhost:3000/*`.
+  - Web Origins must include the app's URLs: the browser calls `userinfo`
+    and `logout` directly.
+- Behind nginx/ingress: `proxy_request_buffering off;` and a large enough
+  `client_max_body_size` for `/api/s3/upload`, or uploads are buffered to
+  disk or rejected before reaching the app.
+
+
+## Known issues / follow-ups
+
+- Opening a folder with more than 1,000 direct items shows only the first
+  1,000, with no notice (no pagination yet). Proposed: "Load more" with
+  `useInfiniteQuery`.
+- Folder dates cost one extra S3 list request per subfolder, and can be off
+  for folders with more than 1,000 objects. Removing them would make every
+  listing a single request.
+- Create-folder / delete were measured at ~5 s in the browser; not
+  reproducible here (SDK ~30 ms, TLS ~20 ms). Use the `Server-Timing` header
+  to see whether the time is in S3 or in queueing.
+- The acl, buckets, buckets/[name] and presign routes still build their own
+  S3 clients; they could use `lib/s3-client.ts`.
+- Unused components (unused before this work): `common/BaseModal.tsx`,
+  `common/LoadingSkeleton.tsx`, `files/FolderBreadcrumb.tsx`.

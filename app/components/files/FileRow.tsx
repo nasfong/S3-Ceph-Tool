@@ -1,21 +1,19 @@
 "use client";
 
-import { useState } from "react";
-import { S3Object } from "@/lib/types";
+import { S3Credentials, S3Object, SelectionClickInfo } from "@/lib/types";
+import { usePrefetchFolder } from "@/lib/s3-api";
 import { formatSize, formatDate, getFileIcon } from "@/lib/format";
 import { getFileName } from "@/lib/s3-prefix";
-import { TrashIcon } from "../icons/BucketPageIcons";
 
 type FileRowProps = {
   file: S3Object;
   bucket: string;
-  credentials?: { endpoint: string; accessKey: string; secretKey: string; rejectUnauthorized: boolean };
+  credentials?: S3Credentials;
   isSelected?: boolean;
   hasSelection?: boolean; // True if ANY items are selected globally
-  onToggleSelect?: () => void;
+  onToggleSelect?: (info: SelectionClickInfo) => void;
   onFolderClick: (folder: S3Object) => void;
   onFileClick: (file: S3Object) => void;
-  onDeleted?: () => void;
 };
 
 export function FileRow({ 
@@ -26,10 +24,9 @@ export function FileRow({
   hasSelection = false,
   onToggleSelect,
   onFolderClick, 
-  onFileClick, 
-  onDeleted 
+  onFileClick,
 }: FileRowProps) {
-  const [deleting, setDeleting] = useState(false);
+  const prefetchFolder = usePrefetchFolder(bucket, credentials);
 
   const handleClick = () => {
     if (file.isFolder) {
@@ -39,56 +36,20 @@ export function FileRow({
     }
   };
 
-  const handleDeleteFolder = async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    
-    if (!confirm(`Delete folder "${getFileName(file.Key)}" and all its contents?`)) {
-      return;
-    }
-
-    setDeleting(true);
-    try {
-      const response = await fetch("/api/s3/delete-folder", {
-        method: "DELETE",
-        headers: credentials ? {
-          "x-s3-endpoint": credentials.endpoint,
-          "x-s3-access-key": credentials.accessKey,
-          "x-s3-secret-key": credentials.secretKey,
-          "x-s3-reject-unauthorized": credentials.rejectUnauthorized ? "true" : "false",
-          "Content-Type": "application/json",
-        } : {},
-        body: JSON.stringify({
-          bucket,
-          folderKey: file.Key,
-        }),
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.error || "Failed to delete folder");
-      }
-
-      onDeleted?.();
-    } catch (err) {
-      alert(`Error deleting folder: ${err instanceof Error ? err.message : "Unknown error"}`);
-    } finally {
-      setDeleting(false);
-    }
-  };
-
   // Use S3-aware filename extraction that properly handles prefixes and decoding
   const filename = getFileName(file.Key);
 
   const handleRowClick = (e: React.MouseEvent) => {
-    // Don't navigate if clicking on checkbox or delete button
+    // Don't navigate if clicking on the checkbox
     if ((e.target as HTMLElement).closest('input[type="checkbox"]') || 
         (e.target as HTMLElement).closest('button')) {
       return;
     }
     
     // If any items are selected, clicking toggles selection instead of navigating
+    // (shift-click here also extends the range, same as the checkbox)
     if (hasSelection) {
-      onToggleSelect?.();
+      onToggleSelect?.({ shiftKey: e.shiftKey });
       return;
     }
     
@@ -100,6 +61,8 @@ export function FileRow({
     return (
       <div
         onClick={handleRowClick}
+        // Load the folder's listing while the pointer is on its way to click.
+        onMouseEnter={() => prefetchFolder(file.Key)}
         className={`grid grid-cols-12 items-center border-b border-hairline px-4 py-3 transition-all duration-150 cursor-pointer ${isSelected ? "bg-brand-500/10" : "hover:bg-fill-faint"}`}
       >
         <span className="col-span-1 flex items-center">
@@ -108,7 +71,9 @@ export function FileRow({
             checked={isSelected}
             onChange={(e) => {
               e.stopPropagation();
-              onToggleSelect?.();
+              // React backs a checkbox's onChange with the native click event,
+              // so shiftKey is genuinely available via nativeEvent here.
+              onToggleSelect?.({ shiftKey: (e.nativeEvent as MouseEvent).shiftKey });
             }}
             className="h-4 w-4 rounded border-hairline cursor-pointer"
           />
@@ -120,16 +85,11 @@ export function FileRow({
           <p className="truncate font-mono text-sm text-primary">{filename}</p>
         </div>
         <p className="col-span-3 truncate font-mono text-xs text-muted">
-          —
+          {file.LastModified ? formatDate(file.LastModified) : "—"}
         </p>
-        <button
-          onClick={handleDeleteFolder}
-          disabled={deleting}
-          className="col-span-2 text-right text-danger hover:text-danger disabled:opacity-50 disabled:cursor-not-allowed transition-colors flex items-center justify-end"
-          title="Delete folder"
-        >
-          {deleting ? "Deleting..." : <TrashIcon />}
-        </button>
+        {/* Folders have no size: S3 stores none for them. They're deleted by
+            selecting them and using the bulk bar. */}
+        <span className="col-span-2 text-right font-mono text-xs text-muted">—</span>
       </div>
     );
   }
@@ -145,7 +105,9 @@ export function FileRow({
           checked={isSelected}
           onChange={(e) => {
             e.stopPropagation();
-            onToggleSelect?.();
+            // React backs a checkbox's onChange with the native click event,
+            // so shiftKey is genuinely available via nativeEvent here.
+            onToggleSelect?.({ shiftKey: (e.nativeEvent as MouseEvent).shiftKey });
           }}
           className="h-4 w-4 rounded border-hairline cursor-pointer"
         />

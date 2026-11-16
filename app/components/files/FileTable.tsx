@@ -1,6 +1,6 @@
 "use client";
 
-import { S3Object, S3Credentials } from "@/lib/types";
+import { S3Object, S3Credentials, SelectionClickInfo } from "@/lib/types";
 import { EmptyState } from "./EmptyState";
 import { FileTableLoading } from "./FileTableLoading";
 import { FileTableHeader } from "./FileTableHeader";
@@ -12,11 +12,10 @@ type FileTableProps = {
   bucket?: string;
   credentials?: S3Credentials;
   selectedKeys?: Set<string>;
-  onToggleSelect?: (key: string) => void;
+  onToggleSelect?: (key: string, info: SelectionClickInfo) => void;
   onToggleSelectAll?: () => void;
   onFolderClick: (folder: S3Object) => void;
   onFileClick: (file: S3Object) => void;
-  onFolderDeleted?: () => void;
 };
 
 export function FileTable({
@@ -29,7 +28,6 @@ export function FileTable({
   onToggleSelectAll = () => {},
   onFolderClick,
   onFileClick,
-  onFolderDeleted,
 }: FileTableProps) {
   if (loading) {
     return <FileTableLoading />;
@@ -53,9 +51,7 @@ export function FileTable({
         selectedKeys={selectedKeys}
         onToggleSelect={onToggleSelect}
         onFolderClick={onFolderClick}
-        onFileClick={onFileClick}
-        onDeleted={onFolderDeleted}
-      />
+        onFileClick={onFileClick}      />
     </div>
   );
 }

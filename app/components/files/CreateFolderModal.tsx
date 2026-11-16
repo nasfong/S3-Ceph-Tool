@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { S3Credentials } from "@/lib/types";
-import { getHeaders } from "@/lib/session";
+import { useCreateFolderMutation } from "@/lib/s3-api";
 
 type CreateFolderModalProps = {
   open: boolean;
@@ -10,7 +10,8 @@ type CreateFolderModalProps = {
   prefix: string;
   credentials: S3Credentials;
   onClose: () => void;
-  onCreated: () => void;
+  /** Optional — the listing refreshes itself via the mutation. */
+  onCreated?: () => void;
 };
 
 export function CreateFolderModal({
@@ -22,46 +23,28 @@ export function CreateFolderModal({
   onCreated,
 }: CreateFolderModalProps) {
   const [folderName, setFolderName] = useState("");
-  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const createFolder = useCreateFolderMutation(credentials, bucket, prefix);
+  const loading = createFolder.isPending;
 
   if (!open) return null;
 
   const handleCreate = async () => {
+    if (loading) return;
     if (!folderName.trim()) {
       setError("Folder name cannot be empty");
       return;
     }
 
-    setLoading(true);
     setError(null);
-
     try {
-      const response = await fetch("/api/s3/create-folder", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...getHeaders(credentials),
-        },
-        body: JSON.stringify({
-          bucket,
-          folderName: folderName.trim(),
-          prefix: prefix || undefined,
-        }),
-      });
-
-      if (!response.ok) {
-        const data = await response.json();
-        throw new Error(data.error || "Failed to create folder");
-      }
+      await createFolder.mutateAsync(folderName.trim());
 
       setFolderName("");
-      onCreated();
+      onCreated?.();
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unknown error");
-    } finally {
-      setLoading(false);
     }
   };
 

@@ -1,4 +1,4 @@
-import { S3Object, S3Credentials } from "@/lib/types";
+import { S3Object, S3Credentials, SelectionClickInfo } from "@/lib/types";
 import { FileRow } from "./FileRow";
 
 type FileTableBodyProps = {
@@ -6,10 +6,9 @@ type FileTableBodyProps = {
   bucket: string;
   credentials?: S3Credentials;
   selectedKeys: Set<string>;
-  onToggleSelect: (key: string) => void;
+  onToggleSelect: (key: string, info: SelectionClickInfo) => void;
   onFolderClick: (folder: S3Object) => void;
   onFileClick: (file: S3Object) => void;
-  onDeleted?: () => void;
 };
 
 export function FileTableBody({
@@ -20,7 +19,6 @@ export function FileTableBody({
   onToggleSelect,
   onFolderClick,
   onFileClick,
-  onDeleted,
 }: FileTableBodyProps) {
   return (
     <>
@@ -41,11 +39,9 @@ export function FileTableBody({
           }
           isSelected={selectedKeys.has(file.Key)}
           hasSelection={selectedKeys.size > 0}
-          onToggleSelect={() => onToggleSelect(file.Key)}
+          onToggleSelect={(info) => onToggleSelect(file.Key, info)}
           onFolderClick={onFolderClick}
-          onFileClick={onFileClick}
-          onDeleted={onDeleted}
-        />
+          onFileClick={onFileClick}        />
       ))}
     </>
   );

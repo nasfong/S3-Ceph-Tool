@@ -2,8 +2,9 @@
 
 import { useState } from "react";
 import { S3Credentials } from "@/lib/types";
-import { getHeaders } from "@/lib/session";
-import { ENV } from "@/lib/env";
+import { useQueryClient } from "@tanstack/react-query";
+import { fetchBuckets, seedBuckets } from "@/lib/s3-api";
+import { Constants } from "@/constants/constants";
 
 type LoginFormProps = {
   onSuccess: (creds: S3Credentials) => void;
@@ -14,6 +15,7 @@ export function LoginForm({ onSuccess }: LoginFormProps) {
   const [secretKey, setSecretKey] = useState("");
   const [validating, setValidating] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const queryClient = useQueryClient();
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -23,28 +25,20 @@ export function LoginForm({ onSuccess }: LoginFormProps) {
     }
 
     const creds: S3Credentials = {
-      endpoint: ENV.S3_ENDPOINT,
+      endpoint: Constants.S3_ENDPOINT,
       accessKey: accessKey.trim(),
       secretKey: secretKey.trim(),
-      rejectUnauthorized: ENV.CERTIFICATE,
+      rejectUnauthorized: Constants.CERTIFICATE,
     };
 
     setValidating(true);
     setValidationError(null);
 
     try {
-      // Validate credentials by testing a simple API call (list buckets)
-      const response = await fetch("/api/s3/buckets", {
-        method: "GET",
-        headers: getHeaders(creds),
-      });
-
-      if (!response.ok) {
-        const data = await response.json();
-        // Use the error message from API which now includes user-friendly messages
-        const errorMessage = data.error || "Invalid credentials. Please check your access key and secret key.";
-        throw new Error(errorMessage);
-      }
+      // Validate credentials by listing buckets, and keep the result: it is
+      // exactly what the buckets page loads next, so it needn't fetch it again.
+      const buckets = await fetchBuckets(creds);
+      seedBuckets(queryClient, buckets);
 
       // Credentials are valid, call onSuccess
       onSuccess(creds);
@@ -59,7 +53,7 @@ export function LoginForm({ onSuccess }: LoginFormProps) {
     <div className="w-full max-w-xl rounded-2xl border border-hairline bg-surface/90 p-8 shadow-[0_24px_80px_-32px_rgba(28,117,188,0.55)] sm:p-10">
       <h2 className="text-2xl font-semibold tracking-tight text-primary">Sign in with access keys</h2>
       <p className="mt-2 text-sm text-muted">
-        Connecting to <span className="font-mono text-secondary">{ENV.S3_ENDPOINT}</span>
+        Connecting to <span className="font-mono text-secondary">{Constants.S3_ENDPOINT}</span>
       </p>
 
       {validationError && (

@@ -1,6 +1,8 @@
 import { S3Client, ListBucketsCommand, CreateBucketCommand, HeadBucketCommand, Bucket } from "@aws-sdk/client-s3";
 import { NextResponse, NextRequest } from "next/server";
 import https from "https";
+import { getBucketIsPublic } from "@/lib/s3-acl-server";
+import { NO_STORE_HEADERS } from "@/lib/http-cache";
 
 function getS3Client(req: NextRequest) {
   const endpoint = req.headers.get("x-s3-endpoint") || "";
@@ -56,7 +58,26 @@ export async function GET(request: NextRequest) {
       })
     );
 
-    return NextResponse.json({ buckets: probed.filter((b) => b !== null) });
+    const reachable = probed.filter((b): b is Bucket => b !== null);
+
+    // Resolve every bucket's visibility here, in parallel, so the client gets
+    // it in one response instead of firing one /acl request per bucket.
+    // allSettled: one failed lookup leaves that bucket's isPublic unknown
+    // rather than failing the whole list.
+    const acls = await Promise.allSettled(
+      reachable.map((b) => getBucketIsPublic(client, b.Name!))
+    );
+
+    const buckets = reachable.map((b, i) => {
+      const acl = acls[i];
+      return {
+        Name: b.Name,
+        CreationDate: b.CreationDate,
+        ...(acl.status === "fulfilled" && { isPublic: acl.value }),
+      };
+    });
+
+    return NextResponse.json({ buckets }, { headers: NO_STORE_HEADERS });
   } catch (err) {
     console.error("S3 list buckets error:", err);
     

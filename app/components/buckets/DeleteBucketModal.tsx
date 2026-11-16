@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { S3Bucket, S3Credentials } from "@/lib/types";
-import { getHeaders } from "@/lib/session";
+import { ApiError, useDeleteBucketMutation } from "@/lib/s3-api";
 
 type DeleteBucketModalProps = {
   open: boolean;
@@ -26,35 +26,24 @@ export function DeleteBucketModal({
   const [errorMessage, setErrorMessage] = useState("");
   // Permission failures can't be retried, so they read differently
   const [denied, setDenied] = useState(false);
+  const deleteBucket = useDeleteBucketMutation(credentials);
 
   if (!open) return null;
 
   const handleDelete = async (force: boolean) => {
+    if (deleteBucket.isPending) return;
     setStage("loading");
     try {
-      const res = await fetch(
-        `/api/s3/buckets/${encodeURIComponent(bucket.Name)}${force ? "?force=true" : ""}`,
-        {
-          method: "DELETE",
-          headers: getHeaders(credentials),
-        }
-      );
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        if (data.bucketNotEmpty && !force) {
-          setStage("notEmpty");
-        } else {
-          setErrorMessage(data.error || "Unknown error");
-          setDenied(Boolean(data.denied));
-          setStage("error");
-        }
-        return;
-      }
-
+      await deleteBucket.mutateAsync({ bucket: bucket.Name, force });
       setStage("success");
     } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.data.bucketNotEmpty && !force) {
+          setStage("notEmpty");
+          return;
+        }
+        setDenied(Boolean(err.data.denied));
+      }
       setErrorMessage(err instanceof Error ? err.message : "Network error");
       setStage("error");
     }

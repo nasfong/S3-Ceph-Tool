@@ -1,26 +1,18 @@
 "use client";
 
-import { useEffect } from "react";
-import { useRouter } from "next/navigation";
 import { Navbar } from "../components/layout/Navbar";
-import { useAuth } from "@/context/AuthProvider";
+import { AuthGate, useAuth } from "@/context/AuthProvider";
 
-export default function BucketsLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
-  const router = useRouter();
+export default function BucketsLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <AuthGate>
+      <BucketsShell>{children}</BucketsShell>
+    </AuthGate>
+  );
+}
+
+function BucketsShell({ children }: { children: React.ReactNode }) {
   const { credentials, logout } = useAuth();
-
-  useEffect(() => {
-    // Redirect to home if no S3 credentials
-    if (credentials === null) {
-      router.replace("/");
-    }
-  }, [router, credentials]);
-
-  if (!credentials) return null;
 
   return (
     <div className="flex flex-col min-h-screen bg-app">

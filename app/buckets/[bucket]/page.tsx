@@ -1,10 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams, useParams } from "next/navigation";
-import { S3Object, S3Bucket } from "@/lib/types";
-import { getHeaders } from "@/lib/session";
-import { normalizePrefix } from "@/lib/s3-prefix";
+import { S3Object, SelectionClickInfo } from "@/lib/types";
+import {
+  useAclQuery,
+  useDeleteObjectsMutation,
+  useMarkFolderChanged,
+} from "@/lib/s3-api";
+import { normalizePrefix, toPagePrefix } from "@/lib/s3-prefix";
 import { Breadcrumbs } from "../../components/layout/Breadcrumbs";
 import { FileTable } from "../../components/files/FileTable";
 import { FileDetailModal } from "../../components/files/FileDetailModal";
@@ -15,7 +19,11 @@ import { useFileList } from "../../hook/useFileList";
 import { ErrorBanner } from "../../components/files/ErrorBanner";
 import { AclBadge } from "../../components/files/AclBadge";
 import { BulkDeleteBar } from "../../components/files/BulkDeleteBar";
+import { ConfirmDeleteModal } from "../../components/common/ConfirmDeleteModal";
 import { FolderPlusIcon, UploadIcon } from "../../components/icons/BucketPageIcons";
+
+/** Rows waiting for the user to confirm their deletion. */
+type PendingDelete = { keys: string[]; title: string };
 
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
@@ -25,36 +33,30 @@ export default function BucketPage() {
   const searchParams = useSearchParams();
 
   const bucket = typeof params.bucket === "string" ? decodeURIComponent(params.bucket) : "";
-  const rawPrefix = searchParams.get("prefix") || "";
-  const prefix = rawPrefix ? decodeURIComponent(rawPrefix) : "";
+  // Also the file-list query key; prefetching builds it the same way.
+  const prefix = toPagePrefix(searchParams.get("prefix"));
 
   const { credentials } = useAuth();
-  const { files, loading, error, setError, refresh } = useFileList(bucket, prefix, credentials);
+  const { files, loading, error, setError } = useFileList(bucket, prefix, credentials);
+  // Usually already cached from the buckets page, so this makes no request.
+  const { data: acl } = useAclQuery(bucket, credentials);
+  const deleteObjects = useDeleteObjectsMutation(credentials, bucket, prefix);
+  const markFolderChanged = useMarkFolderChanged(bucket, prefix);
 
-  const [bucketInfo, setBucketInfo] = useState<S3Bucket | null>(null);
   const [selectedFile, setSelectedFile] = useState<S3Object | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [showCreateFolderModal, setShowCreateFolderModal] = useState(false);
-  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
+  // Anchor for shift-click range select — the index of the last row clicked
+  // without shift held.
+  const lastSelectedIndexRef = useRef<number | null>(null);
 
-  // Fetch bucket ACL info
+  // A new file list (folder navigation, refresh) invalidates the shift-click
+  // anchor — its index would point at a different row than the one clicked.
   useEffect(() => {
-    if (!credentials || !bucket) return;
-    (async () => {
-      try {
-        const res = await fetch(`/api/s3/acl?bucket=${encodeURIComponent(bucket)}`, {
-          headers: getHeaders(credentials),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          setBucketInfo({ Name: bucket, CreationDate: new Date().toISOString(), isPublic: data.isPublic });
-        }
-      } catch (err) {
-        console.error("Failed to fetch bucket info:", err);
-      }
-    })();
-  }, [credentials, bucket]);
+    lastSelectedIndexRef.current = null;
+  }, [files]);
 
   // ── Handlers ────────────────────────────────────────────────────────────────
 
@@ -64,12 +66,24 @@ export default function BucketPage() {
     router.push(`/buckets/${encodeURIComponent(bucket)}?prefix=${encodeURIComponent(normalized)}`);
   };
 
-  const handleFileDeleted = async () => {
+  // The delete mutations refresh the listing themselves.
+  const handleFileDeleted = () => {
     setSelectedFile(null);
-    await refresh();
   };
 
-  const toggleSelectFile = (key: string) => {
+  const toggleSelectFile = (key: string, info?: SelectionClickInfo) => {
+    const index = files.findIndex((f) => f.Key === key);
+
+    // Shift-click extends the selection from the last clicked row to this one,
+    // Finder/Explorer-style — additive, so it doesn't clear an existing selection.
+    if (info?.shiftKey && lastSelectedIndexRef.current !== null && index !== -1) {
+      const [start, end] = [lastSelectedIndexRef.current, index].sort((a, b) => a - b);
+      const rangeKeys = files.slice(start, end + 1).map((f) => f.Key);
+      setSelectedKeys((prev) => new Set([...prev, ...rangeKeys]));
+      lastSelectedIndexRef.current = index;
+      return;
+    }
+
     setSelectedKeys((prev) => {
       const next = new Set(prev);
       if (next.has(key)) {
@@ -79,6 +93,7 @@ export default function BucketPage() {
       }
       return next;
     });
+    if (index !== -1) lastSelectedIndexRef.current = index;
   };
 
   const toggleSelectAll = () => {
@@ -87,35 +102,42 @@ export default function BucketPage() {
     );
   };
 
-  const handleBulkDelete = async () => {
-    if (!credentials || selectedKeys.size === 0) return;
+  // ── Deleting: select rows (files and/or folders), then the bulk bar ─────────
+
+  const requestBulkDelete = () => {
+    if (selectedKeys.size === 0) return;
+    const count = selectedKeys.size;
+    setPendingDelete({
+      keys: Array.from(selectedKeys),
+      title: `Delete ${count} selected item${count !== 1 ? "s" : ""}?`,
+    });
+  };
+
+  const cancelDelete = () => {
+    setPendingDelete(null);
+    deleteObjects.reset();
+  };
+
+  const confirmDelete = async () => {
+    if (!pendingDelete || deleteObjects.isPending) return;
+    const { keys } = pendingDelete;
+    setError(null);
     try {
-      setBulkDeleting(true);
-      setError(null);
-
-      const results = await Promise.allSettled(
-        Array.from(selectedKeys).map((key) =>
-          fetch(`/api/s3/object?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(key)}`, {
-            method: "DELETE",
-            headers: getHeaders(credentials),
-          })
-        )
-      );
-
-      const failedCount = results.filter(
-        (r) => r.status === "rejected" || (r.status === "fulfilled" && !r.value.ok)
-      ).length;
-
-      if (failedCount > 0) setError(`Failed to delete ${failedCount} item(s)`);
-
-      setSelectedKeys(new Set());
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete items");
-    } finally {
-      setBulkDeleting(false);
+      // The rows leave the listing immediately; this resolves once S3 is done.
+      const { failedCount } = await deleteObjects.mutateAsync(keys);
+      setSelectedKeys((prev) => {
+        const next = new Set(prev);
+        for (const key of keys) next.delete(key);
+        return next;
+      });
+      setPendingDelete(null);
+      if (failedCount > 0) setError(`Failed to delete ${failedCount} object(s)`);
+    } catch {
+      // Shown in the modal; the rows are already restored.
     }
   };
+
+  const deletesFolder = pendingDelete?.keys.some((k) => k.endsWith("/")) ?? false;
 
   if (!credentials) return null;
 
@@ -136,7 +158,7 @@ export default function BucketPage() {
 
         <div className="flex items-center gap-2 ml-auto">
           {/* ACL badge */}
-          {bucketInfo && <AclBadge isPublic={bucketInfo.isPublic ?? false} />}
+          {acl && <AclBadge isPublic={acl.isPublic ?? false} />}
 
           <div className="mx-1 h-4 w-px bg-fill-strong" />
 
@@ -171,18 +193,36 @@ export default function BucketPage() {
         onToggleSelectAll={toggleSelectAll}
         onFolderClick={handleFolderClick}
         onFileClick={setSelectedFile}
-        onFolderDeleted={handleFileDeleted}
       />
 
-      {/* Bulk delete bar */}
+      {/* Bulk delete bar — fixed to the viewport, so reserve room beneath the
+          table for it rather than letting it cover the last rows. */}
       {selectedKeys.size > 0 && (
-        <BulkDeleteBar
-          count={selectedKeys.size}
-          loading={bulkDeleting}
-          onDelete={handleBulkDelete}
-          onClear={() => setSelectedKeys(new Set())}
-        />
+        <>
+          <div className="h-20" aria-hidden />
+          <BulkDeleteBar
+            count={selectedKeys.size}
+            loading={deleteObjects.isPending}
+            onDelete={requestBulkDelete}
+            onClear={() => setSelectedKeys(new Set())}
+          />
+        </>
       )}
+
+      <ConfirmDeleteModal
+        open={pendingDelete !== null}
+        title={pendingDelete?.title ?? ""}
+        description={
+          deletesFolder
+            ? "Folders are deleted with everything inside them. This can't be undone."
+            : "This can't be undone."
+        }
+        itemCount={pendingDelete?.keys.length}
+        pending={deleteObjects.isPending}
+        error={deleteObjects.error?.message}
+        onConfirm={confirmDelete}
+        onCancel={cancelDelete}
+      />
 
       {/* File detail modal */}
       {selectedFile && (
@@ -202,7 +242,7 @@ export default function BucketPage() {
         prefix={prefix}
         credentials={credentials}
         onClose={() => setShowUploadModal(false)}
-        onUploaded={refresh}
+        onUploaded={markFolderChanged}
       />
 
       {/* Create folder modal */}
@@ -212,7 +252,6 @@ export default function BucketPage() {
         prefix={prefix}
         credentials={credentials}
         onClose={() => setShowCreateFolderModal(false)}
-        onCreated={refresh}
       />
     </>
   );

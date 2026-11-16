@@ -1,6 +1,8 @@
-import { S3Client, GetBucketPolicyCommand, PutBucketPolicyCommand, DeleteBucketPolicyCommand } from "@aws-sdk/client-s3";
+import { S3Client, PutBucketPolicyCommand, DeleteBucketPolicyCommand } from "@aws-sdk/client-s3";
 import { NextResponse, NextRequest } from "next/server";
 import https from "https";
+import { getBucketIsPublic } from "@/lib/s3-acl-server";
+import { NO_STORE_HEADERS } from "@/lib/http-cache";
 
 /**
  * Turns an S3 error into something worth showing a user.
@@ -68,35 +70,9 @@ export async function GET(request: NextRequest) {
       },
     });
 
-    // MinIO uses bucket policies for public access, not ACLs
-    // Try to get the bucket policy to check if it's public
-    // null = we genuinely cannot tell, because this credential may not read the
-    // policy. Reporting "private" there would present a guess as fact.
-    let isPublic: boolean | null = false;
-    try {
-      const policyResponse = await s3.send(new GetBucketPolicyCommand({ Bucket: bucket }));
-      if (policyResponse.Policy) {
-        const policy = JSON.parse(policyResponse.Policy);
-        // Check if policy allows public read access
-        isPublic = policy.Statement?.some((statement: Record<string, unknown>) => 
-          statement.Effect === "Allow" && 
-          statement.Principal === "*" &&
-          (Array.isArray(statement.Action) ? statement.Action.includes("s3:GetObject") : statement.Action === "s3:GetObject" || statement.Action === "*")
-        ) || false;
-      }
-    } catch (policyErr) {
-      const name = (policyErr as { name?: string }).name;
-      const status = (policyErr as { $metadata?: { httpStatusCode?: number } }).$metadata
-        ?.httpStatusCode;
+    const isPublic = await getBucketIsPublic(s3, bucket);
 
-      // No policy at all means the bucket really is private. Being denied the
-      // read is different: we cannot see it, so say so instead of guessing.
-      isPublic = status === 403 || name === "AccessDenied" ? null : false;
-    }
-
-    return NextResponse.json({ 
-      isPublic,
-    });
+    return NextResponse.json({ isPublic }, { headers: NO_STORE_HEADERS });
   } catch (err) {
     console.error("S3 get ACL error:", err);
     const { message, status } = describeS3Error(err, "Failed to get bucket ACL");

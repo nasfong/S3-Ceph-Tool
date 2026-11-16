@@ -1,40 +1,30 @@
-import { useCallback, useEffect, useState } from "react";
-import { S3Object } from "@/lib/types";
-import { getHeaders } from "@/lib/session";
+import { useState } from "react";
+import { S3Credentials, S3Object } from "@/lib/types";
+import { useFileListQuery } from "@/lib/s3-api";
 
-export function useFileList(
-  bucket: string,
-  prefix: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  credentials: ReturnType<any>
-) {
-  const [files, setFiles] = useState<S3Object[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+const EMPTY: S3Object[] = [];
 
-  const refresh = useCallback(async () => {
-    if (!credentials || !bucket) return;
-    try {
-      setLoading(true);
-      setError(null);
-      const qs = new URLSearchParams({ bucket, ...(prefix && { prefix }) });
-      const res = await fetch(`/api/s3/list?${qs}`, { headers: getHeaders(credentials) });
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || "Failed to fetch files");
-      }
-      const data = await res.json();
-      setFiles(data.files || []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unknown error");
-    } finally {
-      setLoading(false);
-    }
-  }, [credentials, bucket, prefix]);
+/**
+ * The file listing for one folder, plus a page-level error slot that action
+ * failures (e.g. bulk delete) can write into alongside the query's own error.
+ */
+export function useFileList(bucket: string, prefix: string, credentials: S3Credentials | null) {
+  const query = useFileListQuery(bucket, prefix, credentials);
+  const [actionError, setActionError] = useState<string | null>(null);
+  // Dismissing hides the current query error until a different one occurs.
+  const [dismissedError, setDismissedError] = useState<Error | null>(null);
 
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
+  const queryError = query.error && query.error !== dismissedError ? query.error.message : null;
 
-  return { files, loading, error, setError, refresh };
+  const setError = (message: string | null) => {
+    setActionError(message);
+    if (message === null && query.error) setDismissedError(query.error);
+  };
+
+  return {
+    files: query.data ?? EMPTY,
+    loading: query.isLoading,
+    error: actionError ?? queryError,
+    setError,
+  };
 }

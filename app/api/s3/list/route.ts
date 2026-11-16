@@ -1,38 +1,70 @@
 import { S3Client, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { NextResponse, NextRequest } from "next/server";
-import https from "https";
-import { normalizePrefix, sortS3Objects } from "@/lib/s3-prefix";
+import { isLegacyFolderMarker, sortS3Objects, toS3Prefix } from "@/lib/s3-prefix";
+import { NO_STORE_HEADERS } from "@/lib/http-cache";
+import { getS3Client, readS3Auth, serverTiming } from "@/lib/s3-client";
 
-function getS3Client(req: NextRequest) {
-  const endpoint = req.headers.get("x-s3-endpoint") || "";
-  const accessKeyId = req.headers.get("x-s3-access-key") || "";
-  const secretAccessKey = req.headers.get("x-s3-secret-key") || "";
-  const rejectUnauthorized = req.headers.get("x-s3-reject-unauthorized") !== "false";
+const FOLDER_DATE_CONCURRENCY = 8;
 
-  return new S3Client({
-    endpoint,
-    credentials: { accessKeyId, secretAccessKey },
-    forcePathStyle: true,
-    region: "us-east-1",
-    requestHandler: {
-      requestTimeout: 10000,
-      httpsAgent: new https.Agent({
-        rejectUnauthorized,
-      }),
-    },
+/**
+ * A folder's "last modified" is the newest file beneath it (subfolders
+ * included), or "" when it holds no files. Only the first page (≤1000 keys) is
+ * scanned so huge folders don't stall the listing.
+ *
+ * Folders have no size: S3 stores none, and a total over only the first 1,000
+ * objects would be wrong for bigger folders.
+ */
+async function getFolderLastModified(
+  client: S3Client,
+  bucket: string,
+  prefix: string
+): Promise<string> {
+  try {
+    const res = await client.send(
+      new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, MaxKeys: 1000 })
+    );
+    let latest = 0;
+    for (const obj of res.Contents || []) {
+      // Only real files count. Folder markers ("x/") and old ".keep"
+      // placeholders date from when a folder was created, so an empty folder
+      // (or one holding only empty subfolders) has no date.
+      const key = obj.Key ?? "";
+      if (key.endsWith("/") || isLegacyFolderMarker(key, obj.Size ?? 0)) continue;
+      const t = obj.LastModified?.getTime() ?? 0;
+      if (t > latest) latest = t;
+    }
+    return latest ? new Date(latest).toISOString() : "";
+  } catch {
+    // Shown as "—"; the folder itself still lists.
+    return "";
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const i = next++;
+      results[i] = await fn(items[i]);
+    }
   });
+  await Promise.all(workers);
+  return results;
 }
 
 export async function GET(request: NextRequest) {
   try {
-    const endpoint = request.headers.get("x-s3-endpoint");
-    const accessKey = request.headers.get("x-s3-access-key");
-    const secretKey = request.headers.get("x-s3-secret-key");
+    const auth = readS3Auth(request);
     const { searchParams } = new URL(request.url);
     const bucket = searchParams.get("bucket");
-    let prefixParam = searchParams.get("prefix") || "";
+    const prefixParam = searchParams.get("prefix") || "";
 
-    if (!endpoint || !accessKey || !secretKey) {
+    if (!auth) {
       return NextResponse.json(
         { error: "Missing S3 credentials or endpoint" },
         { status: 401 }
@@ -49,35 +81,15 @@ export async function GET(request: NextRequest) {
     // The searchParams already provides the decoded version
     // (Next.js automatically decodes URL parameters)
     // So we use the prefix as-is from searchParams
-    let prefix = prefixParam;
+    const prefix = prefixParam;
     
-    // IMPORTANT: For S3 API, we need the ENCODED prefix with proper slash encoding
-    // When prefix contains special chars, it may be partially encoded already
-    // S3 expects keys exactly as they were stored
-    // Examples:
-    // - User folder "favicon_io (3)" gets stored as "favicon_io%20%283%29/" in S3
-    // - To list contents, we must use Prefix: "favicon_io%20%283%29/"
-    // - If we use "favicon_io (3)/", S3 won't find anything
-    
-    // The prefix from URL is DECODED by Next.js
-    // We need to encode each component to match S3 storage
-    const prefixParts = prefix.split('/').filter(p => p);
-    const encodedPrefixParts = prefixParts.map(part => encodeURIComponent(part));
-    const s3Prefix = encodedPrefixParts.length > 0 
-      ? encodedPrefixParts.join('/') + '/' 
-      : '';
-    
-    // console.log('[GET /api/s3/list] URL prefix handling:', {
-    //   rawQueryParam: prefixParam,
-    //   decodedPrefix: prefix,
-    //   prefixParts,
-    //   encodedPrefixParts,
-    //   s3Prefix,
-    //   bucket,
-    //   endpoint,
-    // });
+    // The query param arrives decoded, but keys are stored with each segment
+    // URL-encoded: folder "favicon_io (3)" is "favicon_io%20%283%29/" in S3,
+    // and listing "favicon_io (3)/" would find nothing.
+    const s3Prefix = toS3Prefix(prefix);
 
-    const client = getS3Client(request);
+    const startedAt = performance.now();
+    const client = getS3Client(auth);
     const data = await client.send(
       new ListObjectsV2Command({
         Bucket: bucket,
@@ -86,33 +98,29 @@ export async function GET(request: NextRequest) {
       })
     );
 
-    // console.log('[GET /api/s3/list] S3 Response:', {
-    //   queryPrefix: prefix,
-    //   s3Prefix,
-    //   commonPrefixes: data.CommonPrefixes?.map(cp => ({
-    //     Prefix: cp.Prefix,
-    //     decodedName: cp.Prefix ? decodeURIComponent(cp.Prefix.replace(/\/$/, '')) : '',
-    //   })) || [],
-    //   contentCount: data.Contents?.length || 0,
-    //   contents: data.Contents?.slice(0, 5).map(obj => ({
-    //     Key: obj.Key,
-    //     Size: obj.Size,
-    //     decodedName: obj.Key ? decodeURIComponent(obj.Key.replace(new RegExp(`^${s3Prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`), '')) : '',
-    //   })) || [],
-    // });
-
     // Combine folders (CommonPrefixes) and files (Contents)
     // CommonPrefixes already include trailing "/" from S3 API
-    const folders =
-      data.CommonPrefixes?.map((cp) => ({
-        Key: cp.Prefix || "",
-        Size: 0,
-        LastModified: new Date().toISOString(),
-        isFolder: true,
-      })) || [];
+    const folderPrefixes = (data.CommonPrefixes || [])
+      .map((cp) => cp.Prefix || "")
+      .filter(Boolean);
+    const folderDates = await mapWithConcurrency(folderPrefixes, FOLDER_DATE_CONCURRENCY, (p) =>
+      getFolderLastModified(client, bucket, p)
+    );
+    const folders = folderPrefixes.map((Key, i) => ({
+      Key,
+      Size: 0,
+      // S3 prefixes carry no date of their own; it comes from the files inside.
+      // "" means none (empty folder, or the lookup failed).
+      LastModified: folderDates[i],
+      isFolder: true,
+    }));
 
     const files =
-      data.Contents?.filter((obj) => obj.Key !== prefix)
+      data.Contents?.filter(
+        // Hide the folder's own "prefix/" marker and old ".keep" placeholders;
+        // the folder still lists (empty) because its marker exists.
+        (obj) => obj.Key !== s3Prefix && !isLegacyFolderMarker(obj.Key ?? "", obj.Size ?? 0)
+      )
         .map((obj) => ({
           Key: obj.Key || "",
           Size: obj.Size || 0,
@@ -125,7 +133,10 @@ export async function GET(request: NextRequest) {
     // Combine and sort: folders first, then files alphabetically
     const combined = sortS3Objects([...folders, ...files]);
 
-    return NextResponse.json({ files: combined, prefix, bucket });
+    return NextResponse.json(
+      { files: combined, prefix, bucket },
+      { headers: { ...NO_STORE_HEADERS, ...serverTiming(startedAt) } }
+    );
   } catch (err) {
     console.error("S3 list error:", err);
     let errorMessage = "Failed to list S3 objects";

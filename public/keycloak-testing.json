@@ -1,0 +1,8 @@
+{
+  "realm": "cloud",
+  "auth-server-url": "https://id.testing.sabay.com/",
+  "ssl-required": "external",
+  "resource": "cloud_user",
+  "public-client": true,
+  "confidential-port": 0
+}

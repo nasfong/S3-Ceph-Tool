@@ -23,6 +23,11 @@ export type S3Object = {
   isFolder: boolean;
 };
 
+/** Modifier state for a selection click — shift-click extends a range. */
+export type SelectionClickInfo = {
+  shiftKey: boolean;
+};
+
 export type BreadcrumbSegment = {
   label: string;
   prefix: string;

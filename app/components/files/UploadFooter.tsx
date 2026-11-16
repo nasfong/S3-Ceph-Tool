@@ -9,6 +9,8 @@ type UploadFooterProps = {
   pendingCount: number;
   uploadingCount: number;
   allDone: boolean;
+  /** A batch is running; later files still read "pending" until their turn. */
+  uploading: boolean;
   onCancel: () => void;
   onDone: () => void;
   onStartUpload: () => void;
@@ -22,6 +24,7 @@ export function UploadFooter({
   pendingCount,
   uploadingCount,
   allDone,
+  uploading,
   onCancel,
   onDone,
   onStartUpload,
@@ -67,10 +70,10 @@ export function UploadFooter({
         ) : (
           <button
             onClick={onStartUpload}
-            disabled={pendingCount === 0}
+            disabled={pendingCount === 0 || uploading}
             className="flex items-center gap-1.5 rounded-lg bg-brand-600 px-4 py-1.5 text-xs font-semibold text-white transition-all duration-150 hover:bg-brand-500 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            {uploadingCount > 0 ? (
+            {uploading || uploadingCount > 0 ? (
               <>
                 <SpinnerIcon />
                 {doneCount}/{itemCount}

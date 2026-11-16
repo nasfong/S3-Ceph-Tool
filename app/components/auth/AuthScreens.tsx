@@ -1,6 +1,6 @@
 "use client";
 
-/** Full-screen states the AuthProvider shows instead of the app. */
+/** Full-screen states the AuthGate shows instead of the app. */
 
 export const FullScreenSpinner = () => (
   <div className="flex items-center justify-center min-h-screen bg-app">

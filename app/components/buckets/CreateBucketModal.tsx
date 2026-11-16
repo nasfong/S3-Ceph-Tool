@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { S3Credentials } from "@/lib/types";
-import { getHeaders } from "@/lib/session";
+import { useCreateBucketMutation } from "@/lib/s3-api";
 
 type CreateBucketModalProps = {
   open: boolean;
@@ -18,8 +18,9 @@ export function CreateBucketModal({
   credentials,
 }: CreateBucketModalProps) {
   const [bucketName, setBucketName] = useState("");
-  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const createBucket = useCreateBucketMutation(credentials);
+  const loading = createBucket.isPending;
 
   useEffect(() => {
     const handleEscape = (e: KeyboardEvent) => {
@@ -33,38 +34,22 @@ export function CreateBucketModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    // Enter in the field submits the form even while the button is disabled.
+    if (loading) return;
     if (!bucketName.trim()) {
       setError("Bucket name is required");
       return;
     }
 
     try {
-      setLoading(true);
       setError(null);
-
-      const res = await fetch("/api/s3/buckets", {
-        method: "POST",
-        headers: {
-          ...getHeaders(credentials),
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          bucketName: bucketName.trim(),
-        }),
-      });
-
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(data.error || "Failed to create bucket");
-      }
+      await createBucket.mutateAsync(bucketName.trim());
 
       setBucketName("");
       onCreated(bucketName.trim());
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unknown error");
-    } finally {
-      setLoading(false);
     }
   };
 

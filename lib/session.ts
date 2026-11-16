@@ -1,6 +1,7 @@
-import { AuthMode, S3Credentials } from "./types";
+import { S3Credentials } from "./types";
 
-const MODE_KEY = "s3-auth-mode";
+// Access-key sign-in, kept per tab in sessionStorage. Keycloak sign-in does not
+// use this file: its tokens live in localStorage (see lib/auth/auth.ts).
 const CREDS_KEY = "s3-credentials";
 
 export function getHeaders(creds: S3Credentials): Record<string, string> {
@@ -10,17 +11,6 @@ export function getHeaders(creds: S3Credentials): Record<string, string> {
     "x-s3-secret-key": creds.secretKey,
     "x-s3-reject-unauthorized": String(creds.rejectUnauthorized),
   };
-}
-
-export function loadAuthMode(): AuthMode | null {
-  if (typeof window === "undefined") return null;
-  const mode = sessionStorage.getItem(MODE_KEY);
-  return mode === "keycloak" || mode === "credentials" ? mode : null;
-}
-
-export function saveAuthMode(mode: AuthMode): void {
-  if (typeof window === "undefined") return;
-  sessionStorage.setItem(MODE_KEY, mode);
 }
 
 export function loadCredentials(): S3Credentials | null {
@@ -55,6 +45,5 @@ export function saveCredentials(creds: S3Credentials): void {
 
 export function clearSession(): void {
   if (typeof window === "undefined") return;
-  sessionStorage.removeItem(MODE_KEY);
   sessionStorage.removeItem(CREDS_KEY);
 }

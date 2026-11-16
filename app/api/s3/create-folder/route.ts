@@ -1,44 +1,16 @@
-import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import { PutObjectCommand } from "@aws-sdk/client-s3";
 import { NextResponse, NextRequest } from "next/server";
-import https from "https";
-import { normalizePrefix } from "@/lib/s3-prefix";
-
-function getS3Client(req: NextRequest) {
-  const endpoint = req.headers.get("x-s3-endpoint") || "";
-  const accessKeyId = req.headers.get("x-s3-access-key") || "";
-  const secretAccessKey = req.headers.get("x-s3-secret-key") || "";
-  const rejectUnauthorized = req.headers.get("x-s3-reject-unauthorized") !== "false";
-
-  return new S3Client({
-    endpoint,
-    credentials: { accessKeyId, secretAccessKey },
-    forcePathStyle: true,
-    region: "us-east-1",
-    requestHandler: {
-      requestTimeout: 10000,
-      httpsAgent: new https.Agent({
-        rejectUnauthorized,
-      }),
-    },
-  });
-}
+import { getS3Client, readS3Auth, serverTiming } from "@/lib/s3-client";
+import { toS3Prefix } from "@/lib/s3-prefix";
 
 export async function POST(request: NextRequest) {
   try {
-    const endpoint = request.headers.get("x-s3-endpoint");
-    const accessKey = request.headers.get("x-s3-access-key");
-    const secretKey = request.headers.get("x-s3-secret-key");
-
-    if (!endpoint || !accessKey || !secretKey) {
-      return NextResponse.json(
-        { error: "Missing S3 credentials or endpoint" },
-        { status: 401 }
-      );
+    const auth = readS3Auth(request);
+    if (!auth) {
+      return NextResponse.json({ error: "Missing S3 credentials or endpoint" }, { status: 401 });
     }
 
-    const body = await request.json();
-    const { bucket, folderName, prefix } = body;
-
+    const { bucket, folderName, prefix } = await request.json();
     if (!bucket || !folderName) {
       return NextResponse.json(
         { error: "bucket and folderName parameters required" },
@@ -46,39 +18,25 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Normalize the parent prefix
-    const parentPrefix = prefix ? normalizePrefix(prefix) : "";
-    
-    // Create the full folder path
-    const encodedFolderName = encodeURIComponent(folderName);
-    const folderKey = `${parentPrefix}${encodedFolderName}/`;
+    // `prefix` is the page prefix (decoded); keys are stored encoded per segment,
+    // the same way uploads and the listing build them.
+    const folderKey = `${toS3Prefix(prefix || "")}${encodeURIComponent(folderName)}/`;
 
-    const client = getS3Client(request);
-
-    // Create folder by uploading an empty .keep file
-    const keepFileKey = `${folderKey}.keep`;
-    await client.send(
-      new PutObjectCommand({
-        Bucket: bucket,
-        Key: keepFileKey,
-        Body: Buffer.from(""),
-        ContentType: "application/x-empty",
-      })
+    // A folder is a zero-byte object whose key ends in "/". The listing shows it
+    // as a folder in the parent and hides it inside the folder itself.
+    const startedAt = performance.now();
+    await getS3Client(auth).send(
+      new PutObjectCommand({ Bucket: bucket, Key: folderKey, Body: "" })
     );
 
-    return NextResponse.json({
-      success: true,
-      folderKey,
-      message: `Folder "${folderName}" created successfully`,
-    });
+    return NextResponse.json(
+      { success: true, folderKey },
+      { headers: serverTiming(startedAt) }
+    );
   } catch (err) {
     console.error("Create folder error:", err);
-    let errorMessage = "Failed to create folder";
-    if (err instanceof Error) {
-      errorMessage = err.message;
-    }
     return NextResponse.json(
-      { error: errorMessage, details: String(err) },
+      { error: err instanceof Error ? err.message : "Failed to create folder", details: String(err) },
       { status: 500 }
     );
   }

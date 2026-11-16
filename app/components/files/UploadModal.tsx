@@ -30,10 +30,13 @@ export function UploadModal({
   const folderInputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
 
-  const { items, addFiles, startUpload, cancel, remove, clearAll, allDone, errorMessage, totalBytes, doneCount } = useUpload(
+  // The listing refreshes once when a batch finishes — not per file, and not
+  // only on "Done", so closing the modal with ✕ still shows the new files.
+  const { items, uploading, addFiles, startUpload, cancel, remove, clearAll, allDone, errorMessage, totalBytes, doneCount } = useUpload(
     bucket,
     prefix,
-    credentials
+    credentials,
+    onUploaded
   );
 
   if (!open) return null;
@@ -53,7 +56,6 @@ export function UploadModal({
     onClose();
   };
   const handleDone = () => {
-    onUploaded();
     clearAll();
     onClose();
   };
@@ -124,6 +126,7 @@ export function UploadModal({
             pendingCount={pendingCount}
             uploadingCount={uploadingCount}
             allDone={allDone}
+            uploading={uploading}
             onCancel={handleClose}
             onDone={handleDone}
             onStartUpload={startUpload}

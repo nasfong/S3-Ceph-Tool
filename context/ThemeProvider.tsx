@@ -34,6 +34,9 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     const current =
       (document.documentElement.getAttribute("data-theme") as Theme | null) ??
       "dark";
+    // Reading the DOM is only possible after hydration, so this one sync is
+    // deliberate: the server render can't know the theme.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setThemeState(current);
 
     // Keep in sync with the OS preference while the user hasn't chosen one.

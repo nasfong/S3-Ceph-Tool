@@ -1,258 +1,160 @@
 "use client";
 
-import React, {
+import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
-  useRef,
+  useMemo,
   useState,
-  ReactNode,
-  useCallback,
+  useSyncExternalStore,
+  type ReactNode,
 } from "react";
-import Keycloak from "keycloak-js";
 import { useRouter } from "next/navigation";
-import { initializeKeycloak, loginWithPopup, resetKeycloak } from "@/lib/keycloak";
-import {
-  isKeycloakCallback,
-  isPopupCallback,
-  sendCallbackToOpener,
-} from "@/lib/keycloak-callback";
-import { PopupBlockedError, PopupClosedError } from "@/lib/keycloak-popup";
-import { fetchS3UserDetail, S3UserDetail } from "@/lib/graphql-s3";
-import { AuthMode, S3Credentials } from "@/lib/types";
-import { ENV } from "@/lib/env";
-import {
-  clearSession,
-  loadAuthMode,
-  loadCredentials,
-  saveAuthMode,
-  saveCredentials,
-} from "@/lib/session";
+import { useQueryClient } from "@tanstack/react-query";
+import { UserService } from "@/lib/auth/auth";
+import type { S3UserDetail } from "@/lib/graphql-s3";
+import { s3Keys, useS3UserDetail } from "@/lib/s3-api";
+import { clearSession, loadCredentials } from "@/lib/session";
+import { Constants } from "@/constants/constants";
+import type { AuthMode, S3Credentials } from "@/lib/types";
 import { AuthError, FullScreenSpinner, NoS3Account } from "@/app/components/auth/AuthScreens";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface AuthContextType {
-  mode: AuthMode | null;
-  keycloak: Keycloak | null;
-  authenticated: boolean;
-  token: string | undefined;
-  credentials: S3Credentials | null;
-  loginWithKeycloak: () => void;
-  loginWithCredentials: (creds: S3Credentials) => void;
-  logout: () => void;
-  refreshAuth: () => Promise<void>;
+  mode: AuthMode;
+  credentials: S3Credentials;
+  logout: () => Promise<void>;
 }
 
-type InitState = "loading" | "no-s3-account" | "error" | "ready";
-
-// ─── Context ──────────────────────────────────────────────────────────────────
-
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
 
 const credentialsFromUserDetail = (detail: S3UserDetail): S3Credentials => ({
   accessKey: detail.accessKey,
   secretKey: detail.secretKey,
-  endpoint: ENV.S3_ENDPOINT || "",
-  rejectUnauthorized: ENV.CERTIFICATE,
+  endpoint: Constants.S3_ENDPOINT || "",
+  rejectUnauthorized: Constants.CERTIFICATE,
 });
 
-// ─── Provider ─────────────────────────────────────────────────────────────────
+// ─── Keycloak sign-in: once per page load ─────────────────────────────────────
+// Module-level, so StrictMode's double effect and a gate that unmounts and
+// remounts never start a second sign-in.
 
-export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) => {
+let authReady = false;
+let authStart: Promise<void> | null = null;
+
+const startAuth = () =>
+  (authStart ??= new Promise<void>((resolve, reject) =>
+    UserService.initKeycloak(
+      () => {
+        authReady = true;
+        resolve();
+      },
+      (error) => {
+        authStart = null;
+        reject(error);
+      }
+    )
+  ));
+
+// ─── Access-key session (sessionStorage) ──────────────────────────────────────
+// Read through useSyncExternalStore: null while server-rendering and hydrating
+// (storage can't be read there), then whether this tab signed in with keys.
+
+const noSubscription = () => () => {};
+const hasAccessKeySession = () => loadCredentials() !== null;
+const unknownOnServer = () => null;
+
+// ─── Gate ─────────────────────────────────────────────────────────────────────
+
+/**
+ * Wraps protected routes only. Nothing inside renders until the user is signed
+ * in, either with S3 access keys (this tab) or through Keycloak.
+ */
+export function AuthGate({ children }: { children: ReactNode }) {
   const router = useRouter();
-  const [mode, setMode] = useState<AuthMode | null>(null);
-  const [keycloak, setKeycloak] = useState<Keycloak | null>(null);
-  const [token, setToken] = useState<string | undefined>(undefined);
-  const [credentials, setCredentials] = useState<S3Credentials | null>(null);
-  const [initState, setInitState] = useState<InitState>("loading");
+  const queryClient = useQueryClient();
 
-  // ✅ Ref guard — survives StrictMode double-invoke and Keycloak redirect cycle
-  const isInitializedRef = useRef(false);
+  const accessKeyMode = useSyncExternalStore(noSubscription, hasAccessKeySession, unknownOnServer);
+  // Set while an access-key logout navigates away, so the now-empty
+  // sessionStorage isn't mistaken for "start a Keycloak sign-in".
+  const [signingOut, setSigningOut] = useState(false);
 
-  // Shared tail of every Keycloak sign-in, popup or redirect alike.
-  const completeKeycloakSession = useCallback(async (kc: Keycloak) => {
-    // ✅ Only persist the mode once Keycloak has actually granted access, so an
-    // abandoned login never leaves a marker that force-redirects later visits.
-    if (kc.authenticated) {
-      saveAuthMode("keycloak");
-    }
-
-    const detail = await fetchS3UserDetail(kc.token);
-
-    setKeycloak(kc);
-    setToken(kc.token);
-    setMode("keycloak");
-
-    if (!detail) {
-      setInitState("no-s3-account");
-      return;
-    }
-
-    setCredentials(credentialsFromUserDetail(detail));
-    setInitState("ready");
-  }, []);
-
-  // Redirect sign-in — also how a callback is resumed on page load.
-  const startKeycloakSession = useCallback(async () => {
-    try {
-      await completeKeycloakSession(await initializeKeycloak());
-    } catch (error) {
-      console.error("Initialization failed:", error);
-      setInitState("error");
-    }
-  }, [completeKeycloakSession]);
+  const [keycloakReady, setKeycloakReady] = useState(authReady);
+  const [keycloakFailed, setKeycloakFailed] = useState(false);
 
   useEffect(() => {
-    // ✅ If already initialized (StrictMode second call or redirect back), skip
-    if (isInitializedRef.current) return;
-    isInitializedRef.current = true;
-
-    // ✅ This window is the sign-in popup: hand the callback back to the opener,
-    // which owns the session, and close. Never process the code here.
-    if (isPopupCallback()) {
-      sendCallbackToOpener();
-      return;
-    }
-
-    const init = async () => {
-      const storedMode = loadAuthMode();
-
-      if (!storedMode) {
-        // Back from a redirect sign-in: the callback is in the URL, so resume it
-        // even though nothing was stored before we left.
-        if (isKeycloakCallback()) {
-          await startKeycloakSession();
-          return;
-        }
-
-        // Otherwise render the login chooser without contacting Keycloak.
-        setInitState("ready");
-        return;
-      }
-
-      if (storedMode === "credentials") {
-        const stored = loadCredentials();
-        if (!stored) {
-          clearSession();
-        } else {
-          setMode("credentials");
-          setCredentials(stored);
-        }
-        setInitState("ready");
-        return;
-      }
-
-      await startKeycloakSession();
+    if (accessKeyMode !== false || signingOut || keycloakReady) return;
+    let cancelled = false;
+    startAuth().then(
+      () => !cancelled && setKeycloakReady(true),
+      () => !cancelled && setKeycloakFailed(true)
+    );
+    return () => {
+      cancelled = true;
     };
+  }, [accessKeyMode, signingOut, keycloakReady]);
 
-    init();
-  }, [startKeycloakSession]);
+  // One shared, cached request: StrictMode, remounts and client-side
+  // navigation reuse it instead of asking the gateway again.
+  const userDetail = useS3UserDetail(
+    accessKeyMode === false && keycloakReady && !!UserService.getToken()
+  );
 
-  // ✅ Signs in through a popup so this page never navigates away, falling back to
-  // a redirect when the browser blocks it.
-  const loginWithKeycloak = useCallback(async () => {
-    try {
-      // The chooser stays visible while the popup is open — no spinner until the
-      // user has actually signed in.
-      const kc = await loginWithPopup();
-      setInitState("loading");
-      await completeKeycloakSession(kc);
-    } catch (error) {
-      if (error instanceof PopupBlockedError) {
-        setInitState("loading");
-        await startKeycloakSession();
-        return;
-      }
+  const accessKeyCredentials = useMemo(
+    () => (accessKeyMode ? loadCredentials() : null),
+    [accessKeyMode]
+  );
+  const keycloakCredentials = useMemo(
+    () => (userDetail.data ? credentialsFromUserDetail(userDetail.data) : null),
+    [userDetail.data]
+  );
 
-      // User closed the window — leave them on the chooser, not an error screen.
-      if (error instanceof PopupClosedError) {
-        return;
-      }
-
-      console.error("Keycloak popup sign-in failed:", error);
-      setInitState("error");
-    }
-  }, [completeKeycloakSession, startKeycloakSession]);
-
-  // ✅ Access-key login — no gateway lookup, credentials come straight from the form
-  const loginWithCredentials = useCallback((creds: S3Credentials) => {
-    saveAuthMode("credentials");
-    saveCredentials(creds);
-    setMode("credentials");
-    setCredentials(creds);
-    setInitState("ready");
-  }, []);
-
-  const logout = useCallback(() => {
-    const previousMode = mode;
-    clearSession();
-
-    // Signing out of Keycloak has to leave the site: only Keycloak can end its own
-    // session, and that means a real navigation to its logout endpoint. It sends
-    // the browser back to the app afterwards.
-    if (previousMode === "keycloak" && keycloak) {
-      keycloak.logout({ redirectUri: window.location.origin });
+  const logout = useCallback(async () => {
+    if (accessKeyMode) {
+      // Access keys: stay in the app. Query keys don't include the credential,
+      // so cached buckets/files must never outlive the session that fetched them.
+      setSigningOut(true);
+      clearSession();
+      queryClient.clear();
+      router.replace("/");
       return;
     }
 
-    // Otherwise stay in the app and just navigate home. A reload used to clear
-    // these for us, so do it by hand: forget the Keycloak instance, drop the
-    // session, and leave the error screens (which is where logout may have been
-    // clicked from) so the login page can render.
-    resetKeycloak();
-    setCredentials(null);
-    setMode(null);
-    setToken(undefined);
-    setKeycloak(null);
-    setInitState("ready");
-    router.replace("/");
-  }, [mode, keycloak, router]);
+    // The next user must never see this account (doLogout also reloads the page).
+    queryClient.removeQueries({ queryKey: s3Keys.userDetail() });
+    await UserService.doLogout();
+  }, [accessKeyMode, queryClient, router]);
 
-  // ✅ Re-fetch S3 user detail (Keycloak mode only — key logins have no user detail)
-  const refreshAuth = useCallback(async () => {
-    if (mode !== "keycloak" || !token) return;
-    try {
-      const detail = await fetchS3UserDetail(token);
-      if (detail) {
-        setCredentials(credentialsFromUserDetail(detail));
-      }
-    } catch (err) {
-      console.error("Failed to refresh auth:", err);
-    }
-  }, [mode, token]);
+  // ── Access keys ──
+  if (accessKeyMode === null || signingOut) return <FullScreenSpinner />;
+  if (accessKeyMode && accessKeyCredentials) {
+    return (
+      <AuthContext.Provider value={{ mode: "credentials", credentials: accessKeyCredentials, logout }}>
+        {children}
+      </AuthContext.Provider>
+    );
+  }
 
-  const contextValue: AuthContextType = {
-    mode,
-    keycloak,
-    authenticated: credentials !== null,
-    credentials,
-    token,
-    loginWithKeycloak,
-    loginWithCredentials,
-    logout,
-    refreshAuth,
-  };
-
-  if (initState === "loading") return <FullScreenSpinner />;
-  if (initState === "no-s3-account") return <NoS3Account onLogout={logout} />;
-  if (initState === "error") return <AuthError onLogout={logout} />;
+  // ── Keycloak ──
+  if (keycloakFailed || userDetail.isError) return <AuthError onLogout={logout} />;
+  if (!keycloakReady || userDetail.isPending) return <FullScreenSpinner />;
+  if (!keycloakCredentials) return <NoS3Account onLogout={logout} />;
 
   return (
-    <AuthContext.Provider value={contextValue}>
+    <AuthContext.Provider value={{ mode: "keycloak", credentials: keycloakCredentials, logout }}>
       {children}
     </AuthContext.Provider>
   );
-};
+}
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 
 export const useAuth = (): AuthContextType => {
   const context = useContext(AuthContext);
   if (context === undefined) {
-    throw new Error("useAuth must be used within an AuthProvider");
+    throw new Error("useAuth must be used within an AuthGate");
   }
   return context;
 };
