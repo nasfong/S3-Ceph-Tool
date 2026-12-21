@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams, useParams } from "next/navigation";
 import { S3Object, SelectionClickInfo } from "@/lib/types";
 import {
@@ -20,10 +20,22 @@ import { ErrorBanner } from "../../components/files/ErrorBanner";
 import { AclBadge } from "../../components/files/AclBadge";
 import { BulkDeleteBar } from "../../components/files/BulkDeleteBar";
 import { ConfirmDeleteModal } from "../../components/common/ConfirmDeleteModal";
+import { SuccessToast } from "../../components/common/SuccessToast";
 import { FolderPlusIcon, UploadIcon } from "../../components/icons/BucketPageIcons";
 
 /** Rows waiting for the user to confirm their deletion. */
 type PendingDelete = { keys: string[]; title: string };
+
+const items = (n: number) => `${n.toLocaleString()} selected item${n !== 1 ? "s" : ""}`;
+const objects = (n: number) => `${n.toLocaleString()} object${n !== 1 ? "s" : ""}`;
+
+/** `selected` without the keys `files` no longer lists (the same Set if none). */
+function keepListed(selected: Set<string>, files: S3Object[]): Set<string> {
+  if (selected.size === 0) return selected;
+  const listed = new Set(files.map((f) => f.Key));
+  const kept = new Set([...selected].filter((key) => listed.has(key)));
+  return kept.size === selected.size ? selected : kept;
+}
 
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
@@ -36,11 +48,11 @@ export default function BucketPage() {
   // Also the file-list query key; prefetching builds it the same way.
   const prefix = toPagePrefix(searchParams.get("prefix"));
 
-  const { credentials } = useAuth();
+  const { credentials, mode } = useAuth();
   const { files, loading, error, setError } = useFileList(bucket, prefix, credentials);
   // Usually already cached from the buckets page, so this makes no request.
   const { data: acl } = useAclQuery(bucket, credentials);
-  const deleteObjects = useDeleteObjectsMutation(credentials, bucket, prefix);
+  const deleteObjects = useDeleteObjectsMutation(credentials, mode, bucket, prefix);
   const markFolderChanged = useMarkFolderChanged(bucket, prefix);
 
   const [selectedFile, setSelectedFile] = useState<S3Object | null>(null);
@@ -48,9 +60,21 @@ export default function BucketPage() {
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [showCreateFolderModal, setShowCreateFolderModal] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const dismissNotice = useCallback(() => setNotice(null), []);
   // Anchor for shift-click range select — the index of the last row clicked
   // without shift held.
   const lastSelectedIndexRef = useRef<number | null>(null);
+
+  // Only listed rows can be selected. When a refreshed listing drops rows (a
+  // delete here or in another tab), they leave the selection: after Delete
+  // Selected, what stays selected is what S3 didn't delete. Adjusted during
+  // render, React's pattern for state that follows other values.
+  const [listedFiles, setListedFiles] = useState(files);
+  if (listedFiles !== files) {
+    setListedFiles(files);
+    setSelectedKeys((prev) => keepListed(prev, files));
+  }
 
   // A new file list (folder navigation, refresh) invalidates the shift-click
   // anchor — its index would point at a different row than the one clicked.
@@ -122,18 +146,32 @@ export default function BucketPage() {
     if (!pendingDelete || deleteObjects.isPending) return;
     const { keys } = pendingDelete;
     setError(null);
+    setNotice(null);
     try {
-      // The rows leave the listing immediately; this resolves once S3 is done.
-      const { failedCount } = await deleteObjects.mutateAsync(keys);
-      setSelectedKeys((prev) => {
-        const next = new Set(prev);
-        for (const key of keys) next.delete(key);
-        return next;
-      });
+      // Resolves once the deletion has ended and the listing shows what S3
+      // now holds; the rows that are gone have left the selection with it.
+      const outcome = await deleteObjects.mutateAsync(keys);
       setPendingDelete(null);
-      if (failedCount > 0) setError(`Failed to delete ${failedCount} object(s)`);
+
+      if (!outcome.finished) {
+        // Timed out or lost contact: the job may still be running.
+        setError(outcome.message);
+      } else if (outcome.failedObjects > 0) {
+        const { deletedObjects, failedObjects, failureDetail } = outcome;
+        setError(
+          `Failed to delete ${failedObjects.toLocaleString()} of ${objects(deletedObjects + failedObjects)}` +
+            (failureDetail ? ` — ${failureDetail}` : "")
+        );
+      } else {
+        const { deletedObjects } = outcome;
+        setNotice(
+          `Deleted ${items(keys.length)}` +
+            (deletedObjects > keys.length ? ` (${objects(deletedObjects)})` : "")
+        );
+      }
     } catch {
-      // Shown in the modal; the rows are already restored.
+      // Couldn't start, or the job failed: shown in the modal, which stays
+      // open so the delete can be retried. The listing was still refreshed.
     }
   };
 
@@ -211,7 +249,11 @@ export default function BucketPage() {
 
       <ConfirmDeleteModal
         open={pendingDelete !== null}
-        title={pendingDelete?.title ?? ""}
+        title={
+          deleteObjects.isPending && pendingDelete
+            ? `Deleting ${items(pendingDelete.keys.length)}…`
+            : pendingDelete?.title ?? ""
+        }
         description={
           deletesFolder
             ? "Folders are deleted with everything inside them. This can't be undone."
@@ -219,10 +261,16 @@ export default function BucketPage() {
         }
         itemCount={pendingDelete?.keys.length}
         pending={deleteObjects.isPending}
+        progress={deleteObjects.progress}
+        pendingNote={
+          deletesFolder ? "Folders can hold many objects, so this may take a while." : undefined
+        }
         error={deleteObjects.error?.message}
         onConfirm={confirmDelete}
         onCancel={cancelDelete}
       />
+
+      {notice && <SuccessToast message={notice} onDismiss={dismissNotice} />}
 
       {/* File detail modal */}
       {selectedFile && (

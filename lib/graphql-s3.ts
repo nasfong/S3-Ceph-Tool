@@ -82,3 +82,146 @@ export const fetchS3UserDetail = async (): Promise<S3UserDetail | null> => {
 
   return data?.s3_getUserDetail ?? null;
 };
+
+// ─── Object deletion jobs ─────────────────────────────────────────────────────
+
+export type DeleteBucketObjectsInput = {
+  bucketName: string;
+  /** File keys. */
+  files: string[];
+  /** Folder prefixes ("…/"): each is deleted with everything under it. */
+  folders: string[];
+};
+
+/** What s3_deleteBucketObjects answers: the job it queued, not its result. */
+export type DeletionJobStart = {
+  jobId: string;
+  /** s3_ObjectDeletionStatus: PENDING, PROCESSING, COMPLETED, PARTIALLY_FAILED or FAILED. */
+  status: string | null;
+  message: string | null;
+};
+
+export type ObjectDeletionJobError = {
+  key: string | null;
+  versionId: string | null;
+  code: string | null;
+  message: string | null;
+};
+
+export type ObjectDeletionJob = {
+  jobId: string;
+  /** s3_ObjectDeletionStatus: PENDING, PROCESSING, COMPLETED, PARTIALLY_FAILED or FAILED. */
+  status: string | null;
+  bucketName: string | null;
+  totalObjects: number | null;
+  deletedObjects: number | null;
+  failedObjects: number | null;
+  errors: ObjectDeletionJobError[] | null;
+  lastError: string | null;
+  /** Epoch milliseconds, e.g. 1797823883754. */
+  startedAt: number | null;
+  completedAt: number | null;
+  createdAt: number | null;
+  updatedAt: number | null;
+};
+
+const DELETE_BUCKET_OBJECTS_MUTATION = `
+  mutation S3_deleteBucketObjects($input: s3_DeleteBucketObjectsInput!) {
+    s3_deleteBucketObjects(input: $input) {
+      jobId
+      status
+      message
+    }
+  }
+`;
+
+const GET_OBJECT_DELETION_JOB_QUERY = `
+  query S3_getObjectDeletionJob($jobId: String!) {
+    s3_getObjectDeletionJob(jobId: $jobId) {
+      jobId
+      status
+      bucketName
+      totalObjects
+      deletedObjects
+      failedObjects
+      errors {
+        key
+        versionId
+        code
+        message
+      }
+      lastError
+      startedAt
+      completedAt
+      createdAt
+      updatedAt
+    }
+  }
+`;
+
+/**
+ * Runs one gateway operation and returns its `data`. Throws on any failure (a
+ * network error, a non-2xx, a GraphQL error) with the gateway's message.
+ * Auth-looking failures first go through the same session check as above.
+ */
+async function gatewayRequest<T>(
+  query: string,
+  variables: Record<string, unknown>,
+  signal?: AbortSignal
+): Promise<T> {
+  const response = await fetch(GRAPHQL_ENDPOINT, {
+    method: "POST",
+    headers: gatewayHeaders(),
+    body: JSON.stringify({ query, variables }),
+    signal,
+  });
+
+  if (!response.ok) {
+    if (response.status < 500) await handleApiErrors([{ statusCode: response.status }]);
+    throw new Error(`Gateway returned HTTP ${response.status}`);
+  }
+
+  const { data, errors }: { data?: T | null; errors?: GraphQLError[] } = await response.json();
+
+  if (errors?.length) {
+    await handleApiErrors(errors.map((e) => ({ code: e.extensions?.code, message: e.message })));
+    throw new Error(errors[0].message || "The gateway returned an error");
+  }
+  if (!data) throw new Error("The gateway returned no data");
+  return data;
+}
+
+/**
+ * Queues the deletion of `files` and `folders` in a bucket. Resolving means
+ * only that the job exists: poll it with fetchObjectDeletionJob.
+ */
+export async function startObjectDeletion(input: DeleteBucketObjectsInput): Promise<DeletionJobStart> {
+  const data = await gatewayRequest<{ s3_deleteBucketObjects: Partial<DeletionJobStart> | null }>(
+    DELETE_BUCKET_OBJECTS_MUTATION,
+    { input }
+  );
+  const start = data.s3_deleteBucketObjects;
+  const jobId = typeof start?.jobId === "string" ? start.jobId.trim() : "";
+  if (!jobId) {
+    throw new Error(start?.message || "The gateway did not return a deletion job id");
+  }
+  return { jobId, status: start?.status ?? null, message: start?.message ?? null };
+}
+
+/** A status lookup that hangs this long counts as a failed poll. */
+const JOB_LOOKUP_TIMEOUT_MS = 15_000;
+
+/**
+ * The job's current state, or null when the gateway doesn't know the id. Each
+ * lookup gives up after JOB_LOOKUP_TIMEOUT_MS, so a stalled request can't keep
+ * the delete pending forever. (Starting a job has no such limit: abandoning a
+ * slow start could queue the same deletion twice on retry.)
+ */
+export async function fetchObjectDeletionJob(jobId: string): Promise<ObjectDeletionJob | null> {
+  const data = await gatewayRequest<{ s3_getObjectDeletionJob: ObjectDeletionJob | null }>(
+    GET_OBJECT_DELETION_JOB_QUERY,
+    { jobId },
+    AbortSignal.timeout(JOB_LOOKUP_TIMEOUT_MS)
+  );
+  return data.s3_getObjectDeletionJob;
+}

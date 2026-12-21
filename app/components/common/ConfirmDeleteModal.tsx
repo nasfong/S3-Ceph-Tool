@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
+import { progressPercent, type DeletionProgress } from "@/lib/deletion-job";
 
 type ConfirmDeleteModalProps = {
   open: boolean;
@@ -9,10 +10,58 @@ type ConfirmDeleteModalProps = {
   /** Shown as "N items will be deleted" when given. */
   itemCount?: number;
   pending: boolean;
+  /** While pending: how far a deletion job has got. */
+  progress?: DeletionProgress | null;
+  /** While pending: a line under the progress, e.g. why it may take a while. */
+  pendingNote?: string;
   error?: string | null;
   onConfirm: () => void;
   onCancel: () => void;
 };
+
+function DeletionProgressPanel({ progress, note }: { progress: DeletionProgress; note?: string }) {
+  const percent = progressPercent(progress);
+  const { totalObjects, deletedObjects, failedObjects } = progress;
+  const label =
+    progress.phase === "starting"
+      ? "Starting deletion…"
+      : totalObjects
+        ? `${deletedObjects.toLocaleString()} of ${totalObjects.toLocaleString()} objects deleted`
+        : "Deleting…";
+
+  return (
+    <div className="mt-5 text-left" role="status" aria-live="polite">
+      <div className="flex items-baseline justify-between gap-3 font-mono text-[11px]">
+        <span className="text-secondary">{label}</span>
+        {percent !== null && <span className="text-accent">{Math.floor(percent)}%</span>}
+      </div>
+      <div
+        className="mt-2 h-1.5 overflow-hidden rounded-full bg-fill-strong"
+        role="progressbar"
+        aria-label="Deletion progress"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={percent === null ? undefined : Math.floor(percent)}
+      >
+        {percent === null ? (
+          // Total not known yet: an indeterminate, pulsing bar.
+          <div className="h-full w-full animate-pulse rounded-full bg-linear-to-r from-brand-500/40 via-brand-400/70 to-brand-500/40" />
+        ) : (
+          <div
+            className="h-full rounded-full bg-linear-to-r from-brand-500 to-brand-300 transition-all duration-500"
+            style={{ width: `${percent}%` }}
+          />
+        )}
+      </div>
+      {failedObjects > 0 && (
+        <p className="mt-2 font-mono text-[11px] text-danger">
+          {failedObjects.toLocaleString()} failed so far
+        </p>
+      )}
+      {note && <p className="mt-2 text-xs text-muted">{note}</p>}
+    </div>
+  );
+}
 
 /**
  * The one confirmation used for every delete. Drawn above other modals
@@ -24,6 +73,8 @@ export function ConfirmDeleteModal({
   description,
   itemCount,
   pending,
+  progress,
+  pendingNote,
   error,
   onConfirm,
   onCancel,
@@ -65,6 +116,7 @@ export function ConfirmDeleteModal({
               {itemCount} item{itemCount !== 1 ? "s" : ""} will be deleted
             </p>
           )}
+          {pending && progress && <DeletionProgressPanel progress={progress} note={pendingNote} />}
           {error && (
             <div className="mt-4 rounded-lg border-l-[3px] border-red-500 bg-red-500/10 px-3 py-2 text-left text-sm text-danger">
               {error}
