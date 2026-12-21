@@ -133,19 +133,25 @@ export function Breadcrumbs({
             <li key={`${item.path}-${index}`} className="flex items-center gap-0.5">
               {/* Separator */}
               {index > 0 && !isEllipsis && (
-                <span
-                  className="shrink-0 text-muted"
+                <svg
+                  className="h-4 w-4 shrink-0 text-muted"
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
                   aria-hidden="true"
                 >
-                  /
-                </span>
+                  <path
+                    fillRule="evenodd"
+                    d="M7.21 14.77a.75.75 0 0 1 .02-1.06L11.168 10 7.23 6.29a.75.75 0 1 1 1.04-1.08l4.5 4.25a.75.75 0 0 1 0 1.08l-4.5 4.25a.75.75 0 0 1-1.06-.02Z"
+                    clipRule="evenodd"
+                  />
+                </svg>
               )}
 
               {/* Breadcrumb item */}
               {isLast ? (
                 // Current page - not clickable
                 <span
-                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-primary"
+                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-semibold text-primary"
                   aria-current="page"
                 >
                   {icon && <span aria-hidden="true">{icon}</span>}
@@ -167,12 +173,15 @@ export function Breadcrumbs({
                   onClick={() => handleNavigate(item.href)}
                   onContextMenu={(e) => handleContextMenu(e, item)}
                   onKeyDown={(e) => handleKeyDown(e, item)}
-                  className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-muted transition-all duration-150 hover:bg-fill hover:text-accent focus:bg-fill-strong focus:text-accent focus:outline-none"
+                  className="group flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-accent transition-colors duration-150 hover:bg-fill active:bg-fill-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
                   aria-label={`Navigate to ${item.label}`}
                   title={`Go to ${item.label}`}
                 >
                   {icon && <span aria-hidden="true">{icon}</span>}
-                  <span className="truncate" title={item.label}>
+                  <span
+                    className="truncate underline-offset-4 group-hover:underline"
+                    title={item.label}
+                  >
                     {formatBreadcrumbLabel(item.label)}
                   </span>
                 </button>
