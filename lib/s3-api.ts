@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import {
   useMutation,
   useQuery,
@@ -10,8 +11,18 @@ import {
 } from "@tanstack/react-query";
 import { getHeaders } from "./session";
 import { invalidateEverywhere, notifyOtherTabs } from "./cross-tab";
-import { fetchS3UserDetail } from "./graphql-s3";
-import { S3Bucket, S3Credentials, S3Object } from "./types";
+import { fetchObjectDeletionJob, fetchS3UserDetail, startObjectDeletion } from "./graphql-s3";
+import {
+  STARTING,
+  failureDetail,
+  jobState,
+  progressOf,
+  toOutcome,
+  waitForDeletionJob,
+  type DeletionOutcome,
+  type DeletionProgress,
+} from "./deletion-job";
+import { AuthMode, S3Bucket, S3Credentials, S3Object } from "./types";
 import {
   folderPagePrefix,
   parentPagePrefix,
@@ -127,15 +138,50 @@ function deleteObject(creds: S3Credentials, bucket: string, key: string) {
 
 /**
  * Deletes files and folders ("…/" keys, recursively) in one request; the server
- * batches them into DeleteObjects calls of up to 1000 keys.
+ * batches them into DeleteObjects calls of up to 1000 keys. For access-key
+ * sessions, which have no gateway token for the deletion job.
  */
-async function deleteKeys(creds: S3Credentials, bucket: string, keys: string[]) {
-  const data = await request<{ failed?: { key: string; message: string }[] }>(
+async function deleteKeysDirectly(
+  creds: S3Credentials,
+  bucket: string,
+  keys: string[]
+): Promise<DeletionOutcome> {
+  const data = await request<{ deletedCount?: number; failed?: { key: string; message: string }[] }>(
     "/api/s3/delete-folder",
     creds,
     { method: "DELETE", json: { bucket, keys }, fallbackError: "Failed to delete" }
   );
-  return { failedCount: data.failed?.length ?? 0 };
+  const failed = data.failed ?? [];
+  return {
+    finished: true,
+    deletedObjects: data.deletedCount ?? 0,
+    failedObjects: failed.length,
+    failureDetail: failureDetail(failed),
+  };
+}
+
+/** Deletes the keys through a gateway job, following it to its end. */
+async function deleteKeysWithJob(
+  bucket: string,
+  keys: string[],
+  onProgress: (progress: DeletionProgress) => void
+): Promise<DeletionOutcome> {
+  onProgress(STARTING);
+  const start = await startObjectDeletion({
+    bucketName: bucket,
+    files: keys.filter((k) => !k.endsWith("/")),
+    folders: keys.filter((k) => k.endsWith("/")),
+  });
+  if (jobState(start) === "failed") {
+    throw new Error(start.message || `The deletion job could not start (status ${start.status})`);
+  }
+
+  onProgress({ ...STARTING, phase: "running" });
+  const result = await waitForDeletionJob(start.jobId, {
+    fetchJob: fetchObjectDeletionJob,
+    onUpdate: (job) => onProgress(progressOf(job)),
+  });
+  return toOutcome(result);
 }
 
 // ─── Cache helpers ────────────────────────────────────────────────────────────
@@ -383,26 +429,42 @@ export function useDeleteObjectMutation(creds: S3Credentials | null, bucket: str
 }
 
 /**
- * Deletes rows of the folder at `prefix` — files, and folders with everything
- * in them — in one request. Resolves with how many objects S3 refused to
- * delete; throws only if the request itself failed.
+ * Delete Selected: deletes rows of the folder at `prefix` — files, and folders
+ * with everything in them.
+ *
+ * Signed in with Keycloak, the gateway deletes them in a job
+ * (s3_deleteBucketObjects) that is polled until it ends, and `progress`
+ * follows it. Access-key sessions delete through /api/s3/delete-folder.
+ *
+ * Rows aren't removed from the listing up front: a job can fail or delete only
+ * part of a selection. Whatever the outcome, the listing is refetched, and the
+ * mutation settles only once that refetch is done, so the rows on screen are
+ * what S3 now holds.
+ *
+ * Resolves with the outcome (which may report failed objects, or a job whose
+ * end wasn't seen). Rejects when the job couldn't start or failed.
  */
 export function useDeleteObjectsMutation(
   creds: S3Credentials | null,
+  mode: AuthMode,
   bucket: string,
   prefix: string
 ) {
   const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (keys: string[]) => deleteKeys(requireCreds(creds), bucket, keys),
-    onMutate: (keys) => {
-      const removed = new Set(keys);
-      return updateListOptimistically(qc, bucket, prefix, (rows) =>
-        rows.filter((r) => !removed.has(r.Key))
-      );
+  const [progress, setProgress] = useState<DeletionProgress | null>(null);
+
+  const mutation = useMutation({
+    mutationFn: (keys: string[]) => {
+      const signedIn = requireCreds(creds);
+      if (mode === "keycloak") return deleteKeysWithJob(bucket, keys, setProgress);
+      setProgress({ ...STARTING, phase: "running" });
+      return deleteKeysDirectly(signedIn, bucket, keys);
     },
-    onError: (_err, _keys, snapshot) => rollbackList(qc, snapshot),
-    onSuccess: (_data, keys) => {
+    // Runs even when the job failed or its end wasn't seen: some of the
+    // selection may be gone from S3 by now.
+    onSettled: async (_outcome, _err, keys) => {
+      // The next delete starts from no progress, not this one's last state.
+      setProgress(null);
       for (const key of keys) {
         if (key.endsWith("/")) dropFolderSubtree(qc, bucket, key);
         else qc.removeQueries({ queryKey: s3Keys.presign(bucket, key) });
@@ -411,10 +473,17 @@ export function useDeleteObjectsMutation(
       if (keys.some((k) => k.endsWith("/"))) {
         notifyOtherTabs(s3Keys.listAll(bucket), { exact: false });
       }
+      markFolderChanged(qc, bucket, prefix);
+      // Wait for the listing on screen to refetch (joining the refetch just
+      // started), so the rows shown match S3 when the mutation settles.
+      await qc.refetchQueries(
+        { queryKey: s3Keys.list(bucket, prefix), exact: true, type: "active" },
+        { cancelRefetch: false }
+      );
     },
-    // The refetch also brings back anything S3 refused to delete.
-    onSettled: () => markFolderChanged(qc, bucket, prefix),
   });
+
+  return { ...mutation, progress: mutation.isPending ? progress : null };
 }
 
 /**

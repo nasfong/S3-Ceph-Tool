@@ -51,8 +51,9 @@ instead of "No S3 account".
 - Mutations (upload, delete, new folder, bucket create/delete/ACL)
   invalidate the related queries in every open tab via BroadcastChannel
   (`lib/cross-tab.ts`). Only query keys are sent, never credentials.
-- Create folder and all deletes update the list instantly (optimistic),
-  roll back on error, then refetch.
+- Create folder and single-file delete update the list instantly
+  (optimistic), roll back on error, then refetch. Delete Selected is not
+  optimistic (see below).
 
 
 ## Files and folders
@@ -61,8 +62,18 @@ instead of "No S3 account".
   `.keep` placeholders are hidden from listings. Empty folders still show.
 - Fixed: folders created inside a parent with special characters (e.g.
   `my folder/`) were stored under the wrong key and never appeared.
-- Deleting is one request for any mix of files and folders: the server pages
-  through each folder and deletes in `DeleteObjects` batches of 1,000.
+- Delete Selected (Keycloak sign-in) runs as a gateway job:
+  `s3_deleteBucketObjects` (files and folder prefixes in one call) returns a
+  `jobId`, and `s3_getObjectDeletionJob` is polled (1 s, backing off to 5 s,
+  up to 10 min) until the job completes or fails. The confirm modal shows
+  deleted / total objects while it runs. Rows are not removed up front: when
+  the job ends the listing is refetched, and rows S3 didn't delete stay
+  listed and selected. A job whose end isn't seen (timeout, lost contact)
+  is reported as possibly still running. Polling rules: `lib/deletion-job.ts`.
+- Access-key sessions have no gateway token, so their Delete Selected still
+  uses `/api/s3/delete-folder`: one request for any mix of files and
+  folders, which the server pages through and deletes in `DeleteObjects`
+  batches of 1,000.
   Fixed: bulk-deleting a selected folder used to delete only its marker,
   leaving its contents.
 - One confirm modal for every delete (`ConfirmDeleteModal`): shows the item
