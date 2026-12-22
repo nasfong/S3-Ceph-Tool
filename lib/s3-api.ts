@@ -14,7 +14,6 @@ import { invalidateEverywhere, notifyOtherTabs } from "./cross-tab";
 import { fetchObjectDeletionJob, fetchS3UserDetail, startObjectDeletion } from "./graphql-s3";
 import {
   STARTING,
-  failureDetail,
   jobState,
   progressOf,
   toOutcome,
@@ -22,7 +21,7 @@ import {
   type DeletionOutcome,
   type DeletionProgress,
 } from "./deletion-job";
-import { AuthMode, S3Bucket, S3Credentials, S3Object } from "./types";
+import { S3Bucket, S3Credentials, S3Object } from "./types";
 import {
   folderPagePrefix,
   parentPagePrefix,
@@ -128,46 +127,19 @@ async function fetchPresignedGetUrl(creds: S3Credentials, bucket: string, key: s
   return data.url;
 }
 
-function deleteObject(creds: S3Credentials, bucket: string, key: string) {
-  const qs = new URLSearchParams({ bucket, key });
-  return request(`/api/s3/object?${qs}`, creds, {
-    method: "DELETE",
-    fallbackError: "Failed to delete file",
-  });
-}
-
 /**
- * Deletes files and folders ("…/" keys, recursively) in one request; the server
- * batches them into DeleteObjects calls of up to 1000 keys. For access-key
- * sessions, which have no gateway token for the deletion job.
+ * The only way anything is deleted: files and folders ("…/" keys, with
+ * everything under them) go to a gateway job (s3_deleteBucketObjects, sent
+ * with the S3 keys), which is followed to its end.
  */
-async function deleteKeysDirectly(
+async function deleteKeys(
   creds: S3Credentials,
   bucket: string,
-  keys: string[]
-): Promise<DeletionOutcome> {
-  const data = await request<{ deletedCount?: number; failed?: { key: string; message: string }[] }>(
-    "/api/s3/delete-folder",
-    creds,
-    { method: "DELETE", json: { bucket, keys }, fallbackError: "Failed to delete" }
-  );
-  const failed = data.failed ?? [];
-  return {
-    finished: true,
-    deletedObjects: data.deletedCount ?? 0,
-    failedObjects: failed.length,
-    failureDetail: failureDetail(failed),
-  };
-}
-
-/** Deletes the keys through a gateway job, following it to its end. */
-async function deleteKeysWithJob(
-  bucket: string,
   keys: string[],
-  onProgress: (progress: DeletionProgress) => void
+  onProgress: (progress: DeletionProgress) => void = () => {}
 ): Promise<DeletionOutcome> {
   onProgress(STARTING);
-  const start = await startObjectDeletion({
+  const start = await startObjectDeletion(creds, {
     bucketName: bucket,
     files: keys.filter((k) => !k.endsWith("/")),
     folders: keys.filter((k) => k.endsWith("/")),
@@ -178,10 +150,19 @@ async function deleteKeysWithJob(
 
   onProgress({ ...STARTING, phase: "running" });
   const result = await waitForDeletionJob(start.jobId, {
-    fetchJob: fetchObjectDeletionJob,
+    fetchJob: (jobId) => fetchObjectDeletionJob(creds, jobId),
     onUpdate: (job) => onProgress(progressOf(job)),
   });
   return toOutcome(result);
+}
+
+/** Deletes one file (see deleteKeys). Rejects unless the file is gone. */
+async function deleteObject(creds: S3Credentials, bucket: string, key: string): Promise<void> {
+  const outcome = await deleteKeys(creds, bucket, [key]);
+  if (!outcome.finished) throw new Error(outcome.message);
+  if (outcome.failedObjects > 0) {
+    throw new Error(outcome.failureDetail ? `Failed to delete file — ${outcome.failureDetail}` : "Failed to delete file");
+  }
 }
 
 // ─── Cache helpers ────────────────────────────────────────────────────────────
@@ -413,7 +394,7 @@ export function useCreateFolderMutation(
   });
 }
 
-/** Deletes one file, from the folder that contains it. */
+/** Deletes one file, from the folder that contains it, through a gateway job. */
 export function useDeleteObjectMutation(creds: S3Credentials | null, bucket: string) {
   const qc = useQueryClient();
   return useMutation({
@@ -432,9 +413,8 @@ export function useDeleteObjectMutation(creds: S3Credentials | null, bucket: str
  * Delete Selected: deletes rows of the folder at `prefix` — files, and folders
  * with everything in them.
  *
- * Signed in with Keycloak, the gateway deletes them in a job
- * (s3_deleteBucketObjects) that is polled until it ends, and `progress`
- * follows it. Access-key sessions delete through /api/s3/delete-folder.
+ * The gateway deletes them in a job (see deleteKeys) that is polled until it
+ * ends, and `progress` follows it.
  *
  * Rows aren't removed from the listing up front: a job can fail or delete only
  * part of a selection. Whatever the outcome, the listing is refetched, and the
@@ -446,7 +426,6 @@ export function useDeleteObjectMutation(creds: S3Credentials | null, bucket: str
  */
 export function useDeleteObjectsMutation(
   creds: S3Credentials | null,
-  mode: AuthMode,
   bucket: string,
   prefix: string
 ) {
@@ -454,12 +433,8 @@ export function useDeleteObjectsMutation(
   const [progress, setProgress] = useState<DeletionProgress | null>(null);
 
   const mutation = useMutation({
-    mutationFn: (keys: string[]) => {
-      const signedIn = requireCreds(creds);
-      if (mode === "keycloak") return deleteKeysWithJob(bucket, keys, setProgress);
-      setProgress({ ...STARTING, phase: "running" });
-      return deleteKeysDirectly(signedIn, bucket, keys);
-    },
+    mutationFn: (keys: string[]) =>
+      deleteKeys(requireCreds(creds), bucket, keys, setProgress),
     // Runs even when the job failed or its end wasn't seen: some of the
     // selection may be gone from S3 by now.
     onSettled: async (_outcome, _err, keys) => {

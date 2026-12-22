@@ -1,6 +1,7 @@
 import { Constants, SERVICE_CODE_HEADER } from "@/constants/constants";
 import { UserService } from "./auth/auth";
 import { handleApiErrors } from "./auth/session-check";
+import type { S3Credentials } from "./types";
 
 export type S3UserDetail = {
   accessKey: string;
@@ -160,33 +161,43 @@ const GET_OBJECT_DELETION_JOB_QUERY = `
 `;
 
 /**
- * Runs one gateway operation and returns its `data`. Throws on any failure (a
- * network error, a non-2xx, a GraphQL error) with the gateway's message.
- * Auth-looking failures first go through the same session check as above.
+ * Headers for the gateway's S3 operations. The gateway acts with the S3 keys
+ * alone, so these are the same however the user signed in (Keycloak or access
+ * keys), and no Keycloak token is sent.
  */
-async function gatewayRequest<T>(
+function s3KeyHeaders(creds: S3Credentials): Record<string, string> {
+  return {
+    "Content-Type": "application/json",
+    "service-code": SERVICE_CODE_HEADER,
+    "x-s3-access-key": creds.accessKey,
+    "x-s3-secret-key": creds.secretKey,
+  };
+}
+
+/**
+ * Runs one S3 gateway operation, authorized by the S3 keys, and returns its
+ * `data`. Throws on any failure (a network error, a non-2xx, a GraphQL error)
+ * with the gateway's message. No Keycloak token is sent, so an auth error here
+ * is about the keys, not the session: it's shown, never a reason to log out.
+ */
+async function s3GatewayRequest<T>(
   query: string,
   variables: Record<string, unknown>,
+  creds: S3Credentials,
   signal?: AbortSignal
 ): Promise<T> {
   const response = await fetch(GRAPHQL_ENDPOINT, {
     method: "POST",
-    headers: gatewayHeaders(),
+    headers: s3KeyHeaders(creds),
     body: JSON.stringify({ query, variables }),
     signal,
   });
 
-  if (!response.ok) {
-    if (response.status < 500) await handleApiErrors([{ statusCode: response.status }]);
-    throw new Error(`Gateway returned HTTP ${response.status}`);
-  }
+  if (!response.ok) throw new Error(`Gateway returned HTTP ${response.status}`);
 
   const { data, errors }: { data?: T | null; errors?: GraphQLError[] } = await response.json();
 
-  if (errors?.length) {
-    await handleApiErrors(errors.map((e) => ({ code: e.extensions?.code, message: e.message })));
-    throw new Error(errors[0].message || "The gateway returned an error");
-  }
+  if (errors?.length) throw new Error(errors[0].message || "The gateway returned an error");
   if (!data) throw new Error("The gateway returned no data");
   return data;
 }
@@ -195,10 +206,14 @@ async function gatewayRequest<T>(
  * Queues the deletion of `files` and `folders` in a bucket. Resolving means
  * only that the job exists: poll it with fetchObjectDeletionJob.
  */
-export async function startObjectDeletion(input: DeleteBucketObjectsInput): Promise<DeletionJobStart> {
-  const data = await gatewayRequest<{ s3_deleteBucketObjects: Partial<DeletionJobStart> | null }>(
+export async function startObjectDeletion(
+  creds: S3Credentials,
+  input: DeleteBucketObjectsInput
+): Promise<DeletionJobStart> {
+  const data = await s3GatewayRequest<{ s3_deleteBucketObjects: Partial<DeletionJobStart> | null }>(
     DELETE_BUCKET_OBJECTS_MUTATION,
-    { input }
+    { input },
+    creds
   );
   const start = data.s3_deleteBucketObjects;
   const jobId = typeof start?.jobId === "string" ? start.jobId.trim() : "";
@@ -217,10 +232,14 @@ const JOB_LOOKUP_TIMEOUT_MS = 15_000;
  * the delete pending forever. (Starting a job has no such limit: abandoning a
  * slow start could queue the same deletion twice on retry.)
  */
-export async function fetchObjectDeletionJob(jobId: string): Promise<ObjectDeletionJob | null> {
-  const data = await gatewayRequest<{ s3_getObjectDeletionJob: ObjectDeletionJob | null }>(
+export async function fetchObjectDeletionJob(
+  creds: S3Credentials,
+  jobId: string
+): Promise<ObjectDeletionJob | null> {
+  const data = await s3GatewayRequest<{ s3_getObjectDeletionJob: ObjectDeletionJob | null }>(
     GET_OBJECT_DELETION_JOB_QUERY,
     { jobId },
+    creds,
     AbortSignal.timeout(JOB_LOOKUP_TIMEOUT_MS)
   );
   return data.s3_getObjectDeletionJob;

@@ -48,11 +48,11 @@ export default function BucketPage() {
   // Also the file-list query key; prefetching builds it the same way.
   const prefix = toPagePrefix(searchParams.get("prefix"));
 
-  const { credentials, mode } = useAuth();
+  const { credentials } = useAuth();
   const { files, loading, error, setError } = useFileList(bucket, prefix, credentials);
   // Usually already cached from the buckets page, so this makes no request.
   const { data: acl } = useAclQuery(bucket, credentials);
-  const deleteObjects = useDeleteObjectsMutation(credentials, mode, bucket, prefix);
+  const deleteObjects = useDeleteObjectsMutation(credentials, bucket, prefix);
   const markFolderChanged = useMarkFolderChanged(bucket, prefix);
 
   const [selectedFile, setSelectedFile] = useState<S3Object | null>(null);

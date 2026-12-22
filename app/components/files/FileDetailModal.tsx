@@ -211,7 +211,8 @@ export function FileDetailModal({
   const handleDelete = async () => {
     if (deleting) return;
     try {
-      // The row leaves the listing immediately; this resolves when S3 confirms.
+      // The row leaves the listing immediately; this resolves when the
+      // gateway's deletion job has finished.
       await deleteObject.mutateAsync(file.Key);
       onDeleted?.();
       onClose();
