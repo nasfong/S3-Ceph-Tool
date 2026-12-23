@@ -161,24 +161,14 @@ const GET_OBJECT_DELETION_JOB_QUERY = `
 `;
 
 /**
- * Headers for the gateway's S3 operations. The gateway acts with the S3 keys
- * alone, so these are the same however the user signed in (Keycloak or access
- * keys), and no Keycloak token is sent.
- */
-function s3KeyHeaders(creds: S3Credentials): Record<string, string> {
-  return {
-    "Content-Type": "application/json",
-    "service-code": SERVICE_CODE_HEADER,
-    "x-s3-access-key": creds.accessKey,
-    "x-s3-secret-key": creds.secretKey,
-  };
-}
-
-/**
- * Runs one S3 gateway operation, authorized by the S3 keys, and returns its
- * `data`. Throws on any failure (a network error, a non-2xx, a GraphQL error)
- * with the gateway's message. No Keycloak token is sent, so an auth error here
- * is about the keys, not the session: it's shown, never a reason to log out.
+ * Runs one S3 gateway operation and returns its `data`. It sends the usual
+ * gateway headers (service code, plus the Keycloak token when one is stored)
+ * and the S3 keys, in every sign-in mode. Throws on any failure (a network
+ * error, a non-2xx, a GraphQL error) with the gateway's message.
+ *
+ * When a token was sent, auth-looking failures first go through the same
+ * session check as fetchS3UserDetail. Without one there is no Keycloak
+ * session to check, and the error just stands.
  */
 async function s3GatewayRequest<T>(
   query: string,
@@ -186,18 +176,31 @@ async function s3GatewayRequest<T>(
   creds: S3Credentials,
   signal?: AbortSignal
 ): Promise<T> {
+  const headers: Record<string, string> = {
+    ...gatewayHeaders(),
+    "x-s3-access-key": creds.accessKey,
+    "x-s3-secret-key": creds.secretKey,
+  };
+  const checkSession = headers.Authorization ? handleApiErrors : async () => {};
+
   const response = await fetch(GRAPHQL_ENDPOINT, {
     method: "POST",
-    headers: s3KeyHeaders(creds),
+    headers,
     body: JSON.stringify({ query, variables }),
     signal,
   });
 
-  if (!response.ok) throw new Error(`Gateway returned HTTP ${response.status}`);
+  if (!response.ok) {
+    if (response.status < 500) await checkSession([{ statusCode: response.status }]);
+    throw new Error(`Gateway returned HTTP ${response.status}`);
+  }
 
   const { data, errors }: { data?: T | null; errors?: GraphQLError[] } = await response.json();
 
-  if (errors?.length) throw new Error(errors[0].message || "The gateway returned an error");
+  if (errors?.length) {
+    await checkSession(errors.map((e) => ({ code: e.extensions?.code, message: e.message })));
+    throw new Error(errors[0].message || "The gateway returned an error");
+  }
   if (!data) throw new Error("The gateway returned no data");
   return data;
 }
