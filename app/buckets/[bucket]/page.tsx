@@ -28,17 +28,34 @@ import { SuccessToast } from "../../components/common/SuccessToast";
 import { FolderPlusIcon, UploadIcon } from "../../components/icons/BucketPageIcons";
 
 /** Rows waiting for the user to confirm their deletion. */
-type PendingDelete = { keys: string[]; title: string };
+type PendingDelete = {
+  keys: string[];
+  title: string;
+  /** How many of them are on other pages, out of sight. */
+  otherPagesCount: number;
+};
 
 const items = (n: number) => `${n.toLocaleString()} selected item${n !== 1 ? "s" : ""}`;
 const objects = (n: number) => `${n.toLocaleString()} object${n !== 1 ? "s" : ""}`;
 
-/** `selected` without the keys `files` no longer lists (the same Set if none). */
-function keepListed(selected: Set<string>, files: S3Object[]): Set<string> {
-  if (selected.size === 0) return selected;
-  const listed = new Set(files.map((f) => f.Key));
-  const kept = new Set([...selected].filter((key) => listed.has(key)));
+/** `selected` without the keys that match `gone` (the same Set if none do). */
+function without(selected: Set<string>, gone: (key: string) => boolean): Set<string> {
+  const kept = new Set([...selected].filter((key) => !gone(key)));
   return kept.size === selected.size ? selected : kept;
+}
+
+/**
+ * The rows a finished job didn't delete: a file that failed, or a folder
+ * holding an object that did. All of them when that can't be told, because the
+ * gateway lists only the first failures.
+ */
+function notDeleted(keys: string[], { listed, failedObjects }: DeletionFailures): string[] {
+  if (failedObjects === 0) return [];
+  const rowOf = (failed: string) =>
+    keys.find((key) => (key.endsWith("/") ? failed.startsWith(key) : failed === key));
+  const rows = listed.map(({ key }) => rowOf(key));
+  if (listed.length < failedObjects || rows.includes(undefined)) return keys;
+  return keys.filter((key) => rows.includes(key));
 }
 
 // ─── Page ─────────────────────────────────────────────────────────────────────
@@ -63,6 +80,8 @@ export default function BucketPage() {
     hasNextPage,
     nextPage,
     previousPage,
+    listing,
+    isGone,
     forgetPage,
   } = useFileList(bucket, prefix, credentials);
   // Usually already cached from the buckets page, so this makes no request.
@@ -77,11 +96,13 @@ export default function BucketPage() {
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
   /** Listed in the error banner after a delete that only partly worked. */
   const [deleteFailures, setDeleteFailures] = useState<DeletionFailures | null>(null);
-  // They leave with their error when another folder opens (see useFileList).
-  const [failuresPrefix, setFailuresPrefix] = useState(prefix);
-  if (failuresPrefix !== prefix) {
-    setFailuresPrefix(prefix);
+  // Opening another folder drops the failures, with their error (see
+  // useFileList), and the selection, which is of one folder's rows.
+  const [openPrefix, setOpenPrefix] = useState(prefix);
+  if (openPrefix !== prefix) {
+    setOpenPrefix(prefix);
     setDeleteFailures(null);
+    setSelectedKeys(new Set());
   }
   const [notice, setNotice] = useState<string | null>(null);
   const dismissNotice = useCallback(() => setNotice(null), []);
@@ -89,16 +110,16 @@ export default function BucketPage() {
   // without shift held.
   const lastSelectedIndexRef = useRef<number | null>(null);
 
-  // Only listed rows can be selected, so turning the page clears the selection
-  // and a delete never includes rows out of sight. When a refreshed listing
-  // drops rows (a delete here or in another tab), they leave it too: after Delete
-  // Selected, what stays selected is what S3 didn't delete. Adjusted during
-  // render, React's pattern for state that follows other values.
-  const [listedFiles, setListedFiles] = useState(files);
-  if (listedFiles !== files) {
-    setListedFiles(files);
-    setSelectedKeys((prev) => keepListed(prev, files));
+  // The selection spans the folder's pages. When a listing shows that selected
+  // rows no longer exist (a delete here or in another tab), they leave it.
+  // Adjusted during render, React's pattern for state that follows other values.
+  const [checkedListing, setCheckedListing] = useState(listing);
+  if (checkedListing !== listing) {
+    setCheckedListing(listing);
+    setSelectedKeys((prev) => without(prev, isGone));
   }
+  const selectedHere = files.filter((f) => selectedKeys.has(f.Key)).length;
+  const selectedElsewhere = selectedKeys.size - selectedHere;
 
   // A new file list (folder navigation, refresh) invalidates the shift-click
   // anchor — its index would point at a different row than the one clicked.
@@ -116,9 +137,6 @@ export default function BucketPage() {
   };
 
   const turnPage = (turn: () => void) => {
-    // Cleared now, not when the new rows arrive: until then the bulk bar could
-    // still open a delete of rows that are about to leave the screen.
-    setSelectedKeys(new Set());
     // An old delete error would hide the new page's own error.
     dismissError();
     turn();
@@ -163,9 +181,13 @@ export default function BucketPage() {
     if (index !== -1) lastSelectedIndexRef.current = index;
   };
 
+  /** Only this page's rows; those selected on other pages stay as they are. */
   const toggleSelectAll = () => {
-    setSelectedKeys(
-      selectedKeys.size === files.length ? new Set() : new Set(files.map((f: S3Object) => f.Key))
+    const pageKeys = new Set(files.map((f) => f.Key));
+    setSelectedKeys((prev) =>
+      selectedHere === files.length
+        ? without(prev, (key) => pageKeys.has(key))
+        : new Set([...prev, ...pageKeys])
     );
   };
 
@@ -177,6 +199,7 @@ export default function BucketPage() {
     setPendingDelete({
       keys: Array.from(selectedKeys),
       title: `Delete ${count} selected item${count !== 1 ? "s" : ""}?`,
+      otherPagesCount: selectedElsewhere,
     });
   };
 
@@ -190,6 +213,16 @@ export default function BucketPage() {
     deleteObjects.reset();
   };
 
+  // confirmDelete carries on, and reports the result once the list is fresh.
+  const closeDoneDelete = () => {
+    setPendingDelete(null);
+    deleteObjects.skipDoneWait();
+  };
+
+  // The modal was closed from "Done" before the list had refreshed.
+  const refreshingAfterDelete = deleteObjects.isPending && pendingDelete === null;
+  const tableBusy = changingPage || refreshingAfterDelete;
+
   const confirmDelete = async () => {
     if (!pendingDelete || deleteObjects.isPending) return;
     const { keys } = pendingDelete;
@@ -197,9 +230,17 @@ export default function BucketPage() {
     setNotice(null);
     try {
       // Resolves once the deletion has ended and the listing shows what S3
-      // now holds; the rows that are gone have left the selection with it.
+      // now holds.
       const outcome = await deleteObjects.mutateAsync({ keys, prefix });
       setPendingDelete(null);
+
+      if (outcome.finished) {
+        // What stays selected is what S3 didn't delete. The listing can't tell
+        // for rows on other pages.
+        const deleted = new Set(keys);
+        for (const key of notDeleted(keys, outcome.failures)) deleted.delete(key);
+        setSelectedKeys((prev) => without(prev, (key) => deleted.has(key)));
+      }
 
       if (!outcome.finished) {
         // Timed out or lost contact: the job may still be running.
@@ -274,11 +315,12 @@ export default function BucketPage() {
         </div>
       </div>
 
-      {/* File table — the old page's rows can't be used while the next loads. */}
+      {/* File table — old rows can't be used while the next page loads, or while
+          the list refreshes after a delete. */}
       <div
-        inert={changingPage}
-        aria-busy={changingPage}
-        className={`transition-opacity duration-150 ${changingPage ? "opacity-50" : ""}`}
+        inert={tableBusy}
+        aria-busy={tableBusy}
+        className={`transition-opacity duration-150 ${tableBusy ? "opacity-50" : ""}`}
       >
         <FileTable
           files={files}
@@ -306,11 +348,14 @@ export default function BucketPage() {
 
       {/* Bulk delete bar — fixed to the viewport, so reserve room beneath the
           table for it rather than letting it cover the last rows. */}
-      {selectedKeys.size > 0 && (
+      {selectedKeys.size > 0 && !refreshingAfterDelete && (
         <>
           <div className="h-20" aria-hidden />
           <BulkDeleteBar
             count={selectedKeys.size}
+            otherPagesCount={selectedElsewhere}
+            // Which rows are out of sight isn't settled until the page has loaded.
+            disabled={changingPage}
             loading={deleteObjects.isPending}
             onDelete={requestBulkDelete}
             onClear={() => setSelectedKeys(new Set())}
@@ -325,11 +370,15 @@ export default function BucketPage() {
             ? `Deleting ${items(pendingDelete.keys.length)}…`
             : pendingDelete?.title ?? ""
         }
-        description={
-          deletesFolder
-            ? "Folders are deleted with everything inside them. This can't be undone."
-            : "This can't be undone."
-        }
+        description={[
+          pendingDelete?.otherPagesCount
+            ? `Includes ${pendingDelete.otherPagesCount.toLocaleString()} on other pages.`
+            : "",
+          deletesFolder ? "Folders are deleted with everything inside them." : "",
+          "This can't be undone.",
+        ]
+          .filter(Boolean)
+          .join(" ")}
         itemCount={pendingDelete?.keys.length}
         pending={deleteObjects.isPending}
         progress={deleteObjects.progress}
@@ -344,6 +393,7 @@ export default function BucketPage() {
         }
         onConfirm={confirmDelete}
         onCancel={cancelDelete}
+        onDone={closeDoneDelete}
       />
 
       {notice && <SuccessToast message={notice} onDismiss={dismissNotice} />}

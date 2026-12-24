@@ -42,8 +42,9 @@ export type DeletionProgress = {
    * - "preparing": counting the objects, nothing deleted yet.
    * - "deleting": objects are being deleted.
    * - "retrying": queued again after a temporary error, partly done.
+   * - "done": the job has finished; some objects may have failed.
    */
-  phase: "starting" | "waiting" | "preparing" | "deleting" | "retrying";
+  phase: "starting" | "waiting" | "preparing" | "deleting" | "retrying" | "done";
   /** null until the job has a total. */
   totalObjects: number | null;
   totalIsEstimate: boolean;
@@ -70,6 +71,7 @@ export const STARTING: DeletionProgress = {
 
 function phaseOf(job: ObjectDeletionJob): DeletionProgress["phase"] {
   const deleted = job.deletedObjects ?? 0;
+  if (jobState(job) === "completed") return "done";
   if (job.status === "PENDING") return deleted > 0 ? "retrying" : "waiting";
   if (deleted === 0 && (job.totalIsEstimate || !job.totalObjects)) return "preparing";
   return "deleting";
@@ -77,15 +79,21 @@ function phaseOf(job: ObjectDeletionJob): DeletionProgress["phase"] {
 
 export function progressOf(job: ObjectDeletionJob): DeletionProgress {
   const phase = phaseOf(job);
+  const deletedObjects = job.deletedObjects ?? 0;
+  const failedObjects = failedCount(job);
+  // A finished job's total is known, even if the gateway never replaced its estimate.
+  const settled = phase === "done" && !!job.totalIsEstimate;
   // Until something is deleted the bar pulses: an empty one would look stuck.
-  const showsPercent = !!job.deletedObjects && !!job.totalObjects;
+  const showsPercent = phase === "done" || (!!job.deletedObjects && !!job.totalObjects);
+  // Done with nothing failed is 100%, even if the job had nothing to count.
+  const percent = phase === "done" && failedObjects === 0 ? 100 : (job.progressPercentage ?? 0);
   return {
     phase,
-    totalObjects: job.totalObjects || null,
-    totalIsEstimate: job.totalIsEstimate ?? false,
-    deletedObjects: job.deletedObjects ?? 0,
-    failedObjects: failedCount(job),
-    percent: showsPercent ? Math.min(100, Math.max(0, job.progressPercentage ?? 0)) : null,
+    totalObjects: (settled ? deletedObjects + failedObjects : job.totalObjects) || null,
+    totalIsEstimate: !settled && !!job.totalIsEstimate,
+    deletedObjects,
+    failedObjects,
+    percent: showsPercent ? Math.min(100, Math.max(0, percent)) : null,
     secondsLeft: phase === "deleting" ? secondsLeft(job) : null,
     retryReason: phase === "retrying" ? job.lastError?.trim() || null : null,
   };
@@ -129,6 +137,7 @@ export function progressText(progress: DeletionProgress): string {
     case "retrying":
       return `Retrying… ${counts}`;
     case "deleting":
+    case "done":
       return counts;
   }
 }

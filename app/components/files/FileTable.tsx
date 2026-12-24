@@ -40,7 +40,8 @@ export function FileTable({
   return (
     <div className="overflow-hidden rounded-b-xl border border-t-0 border-hairline bg-surface">
       <FileTableHeader
-        selectedCount={selectedKeys.size}
+        // The selection can include rows of other pages.
+        selectedCount={files.filter((f) => selectedKeys.has(f.Key)).length}
         totalCount={files.length}
         onToggleSelectAll={onToggleSelectAll}
       />

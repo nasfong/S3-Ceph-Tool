@@ -2,11 +2,18 @@ import { XIcon, TrashIcon, SpinnerIcon } from "../icons/BucketPageIcons";
 
 export function BulkDeleteBar({
   count,
+  otherPagesCount,
+  disabled,
   loading,
   onDelete,
   onClear,
 }: {
   count: number;
+  /** How many of them are on other pages, out of sight. */
+  otherPagesCount: number;
+  /** Delete can't be used right now. */
+  disabled: boolean;
+  /** A delete is running. */
   loading: boolean;
   onDelete: () => void;
   onClear: () => void;
@@ -23,6 +30,9 @@ export function BulkDeleteBar({
         </span>
         <span className="text-sm text-secondary">
           item{count !== 1 ? "s" : ""} selected
+          {otherPagesCount > 0 && (
+            <span className="text-muted"> · {otherPagesCount.toLocaleString()} on other pages</span>
+          )}
         </span>
 
         <div className="ml-2 flex items-center gap-2">
@@ -35,7 +45,7 @@ export function BulkDeleteBar({
           </button>
           <button
             onClick={onDelete}
-            disabled={loading}
+            disabled={disabled || loading}
             className="flex items-center gap-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-danger transition-all duration-150 hover:border-red-400/50 hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {loading ? (

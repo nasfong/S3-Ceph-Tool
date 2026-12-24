@@ -70,7 +70,7 @@ Fixed: a folder with more than 1,000 direct items showed only the first
 1,000, with no notice.
 
 - Listings load one page at a time, with Previous / Next. The page size is
-  `PAGE_SIZE` in `app/api/s3/list/route.ts` (currently 10).
+  `PAGE_SIZE` in `app/api/s3/list/route.ts` (currently 50).
 - Uses S3's continuation tokens: `/api/s3/list` takes `token` and returns
   `nextToken` (null on the last page). S3 gives no total and no way to skip
   ahead, so there is no item count and no jumping to a page number.
@@ -78,8 +78,9 @@ Fixed: a folder with more than 1,000 direct items showed only the first
   within each page.
 - Going back up to a folder returns to the page it was left on. Opening a
   folder from the list, or reloading, starts at page 1.
-- Changing page clears the selection, so Delete Selected never includes rows
-  out of sight. "Select all" covers the current page.
+- The selection is kept across a folder's pages, and cleared when another
+  folder opens. "Select all" covers the current page. The bulk bar and the
+  delete confirmation say how many selected items are on other pages.
 - When the last page is emptied, the page before it is shown.
 - Tested against the testing Ceph: every page of a 4,983-file folder, with no
   item missing or repeated.
@@ -108,6 +109,12 @@ New: `app/components/files/FilePagination.tsx`. Page state:
   refetched, and rows S3 didn't delete stay listed and selected. A job whose
   end isn't seen (timeout, lost contact) is reported as possibly still
   running.
+- When a delete finishes (Delete Selected or a single file), the modal's
+  button changes from "Deleting…" to a green "Done" (amber if some objects
+  failed), with the job's final counts above it, while the listing refreshes.
+  Clicking "Done" closes the modal at once, and the list finishes refreshing
+  behind it. Otherwise it closes by itself after the refresh, and at least
+  1.5 s (`SHOW_DONE_MS` in `lib/s3-api.ts`).
 - When some objects can't be deleted, the error lists them with S3's reason
   for each (`DeletionFailureList`). The gateway returns only the first
   failures, so the list says how many of the total it shows.

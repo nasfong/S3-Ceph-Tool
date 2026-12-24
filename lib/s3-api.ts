@@ -174,8 +174,13 @@ async function deleteKeys(
 }
 
 /** Deletes one file (see deleteKeys). Rejects unless the file is gone. */
-async function deleteObject(creds: S3Credentials, bucket: string, key: string): Promise<void> {
-  const outcome = await deleteKeys(creds, bucket, [key]);
+async function deleteObject(
+  creds: S3Credentials,
+  bucket: string,
+  key: string,
+  onProgress: (progress: DeletionProgress) => void
+): Promise<void> {
+  const outcome = await deleteKeys(creds, bucket, [key], onProgress);
   if (!outcome.finished) throw new Error(outcome.message);
   if (outcome.failures.failedObjects > 0) {
     const reason = outcome.failures.listed[0]?.reason ?? outcome.lastError;
@@ -241,13 +246,18 @@ function rollbackList(qc: QueryClient, snapshot: ListSnapshot | undefined) {
 }
 
 /**
- * Whether a new key lands on this page. S3 orders a listing by key, so it does
- * when it falls between the page's rows, or beyond them at either end of the
- * folder.
+ * Whether a key's place is on this page, listed or not. S3 orders a listing by
+ * key, so it is when the key falls between the page's rows, or beyond them at
+ * either end of the folder. `afterStart` says the key is known to come after
+ * the page's start, as every key does on the first page.
  */
-function belongsOnPage({ files, nextToken }: S3ListPage, isFirst: boolean, key: string): boolean {
+export function belongsOnPage(
+  { files, nextToken }: S3ListPage,
+  afterStart: boolean,
+  key: string
+): boolean {
   return (
-    (isFirst || files.some((r) => r.Key < key)) &&
+    (afterStart || files.some((r) => r.Key < key)) &&
     (nextToken === null || files.some((r) => r.Key > key))
   );
 }
@@ -481,19 +491,60 @@ export function useCreateFolderMutation(
   });
 }
 
-/** Deletes one file, from the folder that contains it, through a gateway job. */
+/**
+ * A finished delete stays pending at least this long, so the confirm modal can
+ * show its result even when the listing refreshes at once.
+ */
+const SHOW_DONE_MS = 1500;
+
+/** That wait, which `skip` ends early: the user has closed the modal. */
+function createDoneWait() {
+  let end = () => {};
+  return {
+    start: () =>
+      new Promise<void>((resolve) => {
+        end = resolve;
+        setTimeout(resolve, SHOW_DONE_MS);
+      }),
+    skip: () => end(),
+  };
+}
+
+/**
+ * Deletes one file, from the folder that contains it, through a gateway job
+ * that `progress` follows. Once done, `skipDoneWait` settles it at once.
+ */
 export function useDeleteObjectMutation(creds: S3Credentials | null, bucket: string) {
   const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (key: string) => deleteObject(requireCreds(creds), bucket, key),
+  const [progress, setProgress] = useState<DeletionProgress | null>(null);
+  const [doneWait] = useState(createDoneWait);
+
+  const mutation = useMutation({
+    mutationFn: (key: string) => deleteObject(requireCreds(creds), bucket, key, setProgress),
     onMutate: (key) =>
       updateListOptimistically(qc, bucket, parentPagePrefix(key), ({ files }) =>
         files.filter((r) => r.Key !== key)
       ),
     onError: (_err, _key, snapshot) => rollbackList(qc, snapshot),
-    onSuccess: (_data, key) => qc.removeQueries({ queryKey: s3Keys.presign(bucket, key) }),
-    onSettled: (_data, _err, key) => markFolderChanged(qc, bucket, parentPagePrefix(key)),
+    onSettled: async (_data, err, key) => {
+      markFolderChanged(qc, bucket, parentPagePrefix(key));
+      if (err) {
+        // A retry mustn't start by showing this attempt's result.
+        setProgress(null);
+        return;
+      }
+      await doneWait.start();
+      // Last: the file's preview is still open until now, and would ask for a
+      // new URL for the deleted file.
+      qc.removeQueries({ queryKey: s3Keys.presign(bucket, key) });
+    },
   });
+
+  return {
+    ...mutation,
+    progress: mutation.isPending ? progress : null,
+    skipDoneWait: doneWait.skip,
+  };
 }
 
 /**
@@ -506,7 +557,8 @@ export function useDeleteObjectMutation(creds: S3Credentials | null, bucket: str
  * Rows aren't removed from the listing up front: a job can fail or delete only
  * part of a selection. Whatever the outcome, the listing is refetched, and the
  * mutation settles only once that refetch is done, so the rows on screen are
- * what S3 now holds.
+ * what S3 now holds. Meanwhile `progress` holds a finished job's result, for a
+ * minimum time that `skipDoneWait` ends (the refetch is still waited for).
  *
  * `prefix` is passed with the keys, not to the hook: a running mutation picks
  * up the hook's latest arguments, so going Back to another folder mid-delete
@@ -518,15 +570,20 @@ export function useDeleteObjectMutation(creds: S3Credentials | null, bucket: str
 export function useDeleteObjectsMutation(creds: S3Credentials | null, bucket: string) {
   const qc = useQueryClient();
   const [progress, setProgress] = useState<DeletionProgress | null>(null);
+  const [doneWait] = useState(createDoneWait);
 
   const mutation = useMutation({
+    // Not left to mutationFn, which waits while the browser is offline: until
+    // then the modal would show the last delete's result as this one's.
+    onMutate: () => setProgress(null),
     mutationFn: ({ keys }: { keys: string[]; prefix: string }) =>
       deleteKeys(requireCreds(creds), bucket, keys, setProgress),
     // Runs even when the job failed or its end wasn't seen: some of the
     // selection may be gone from S3 by now.
-    onSettled: async (_outcome, _err, { keys, prefix }) => {
-      // The next delete starts from no progress, not this one's last state.
-      setProgress(null);
+    onSettled: async (outcome, _err, { keys, prefix }) => {
+      const minimumWait = outcome?.finished ? doneWait.start() : undefined;
+      // Only a finished job has a result to show while the listing refreshes.
+      if (!outcome?.finished) setProgress(null);
       for (const key of keys) {
         if (key.endsWith("/")) dropFolderSubtree(qc, bucket, key);
         else qc.removeQueries({ queryKey: s3Keys.presign(bucket, key) });
@@ -536,16 +593,24 @@ export function useDeleteObjectsMutation(creds: S3Credentials | null, bucket: st
         notifyOtherTabs(s3Keys.listAll(bucket), { exact: false });
       }
       markFolderChanged(qc, bucket, prefix);
+      // The selection can span pages: drop the folder's other cached pages, or
+      // turning to one would show its deleted rows until it refetched.
+      qc.removeQueries({ queryKey: s3Keys.list(bucket, prefix), type: "inactive" });
       // Wait for the page on screen to refetch (joining the refetch just
       // started), so the rows shown match S3 when the mutation settles.
       await qc.refetchQueries(
         { queryKey: s3Keys.list(bucket, prefix), type: "active" },
         { cancelRefetch: false }
       );
+      await minimumWait;
     },
   });
 
-  return { ...mutation, progress: mutation.isPending ? progress : null };
+  return {
+    ...mutation,
+    progress: mutation.isPending ? progress : null,
+    skipDoneWait: doneWait.skip,
+  };
 }
 
 /**

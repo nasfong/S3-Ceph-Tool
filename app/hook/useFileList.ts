@@ -1,17 +1,21 @@
 import { useState } from "react";
 import { useIsMutating } from "@tanstack/react-query";
 import { S3Credentials, S3Object } from "@/lib/types";
-import { useFileListQuery } from "@/lib/s3-api";
+import { belongsOnPage, useFileListQuery } from "@/lib/s3-api";
 
 const EMPTY: S3Object[] = [];
 
 /**
- * The tokens of the pages opened in a folder, from the first page (null) to the
- * one on screen. S3 only links a page to the next one, so going back needs the
- * tokens already used.
+ * The pages opened in a folder, from the first to the one on screen. S3 only
+ * links a page to the next one, so going back needs the tokens already used.
+ * `after` is the key a page starts after. Both are null for the first page.
  */
-type PageTrail = (string | null)[];
-const FIRST_PAGE: PageTrail = [null];
+type PageTrail = { token: string | null; after: string | null }[];
+const FIRST_PAGE: PageTrail = [{ token: null, after: null }];
+
+/** The last key in S3's order; rows are sorted for display, folders first. */
+const lastKey = (files: S3Object[]) =>
+  files.reduce<string | null>((max, { Key }) => (max === null || Key > max ? Key : max), null);
 
 /**
  * The file listing for one folder, a page at a time, plus a page-level error
@@ -26,11 +30,14 @@ export function useFileList(bucket: string, prefix: string, credentials: S3Crede
   const trail = trails[folder] ?? FIRST_PAGE;
   const setTrail = (next: PageTrail) => setTrails((prev) => ({ ...prev, [folder]: next }));
 
-  const query = useFileListQuery(bucket, prefix, trail[trail.length - 1], credentials);
+  const { token, after } = trail[trail.length - 1];
+
+  const query = useFileListQuery(bucket, prefix, token, credentials);
   const files = query.data?.files ?? EMPTY;
   // While a page loads, `query` still holds the page before it.
   const changingPage = query.isPlaceholderData;
-  const nextToken = changingPage ? null : (query.data?.nextToken ?? null);
+  const listing = changingPage ? undefined : query.data;
+  const nextToken = listing?.nextToken ?? null;
 
   // The last page was emptied (its rows were deleted): show the one before it.
   // Not during a mutation, when rows may be gone only optimistically and come
@@ -76,11 +83,23 @@ export function useFileList(bucket: string, prefix: string, credentials: S3Crede
     changingPage,
     hasNextPage: nextToken !== null,
     nextPage: () => {
-      if (nextToken !== null) setTrail([...trail, nextToken]);
+      if (nextToken !== null) {
+        setTrail([...trail, { token: nextToken, after: lastKey(files) ?? after }]);
+      }
     },
     previousPage: () => {
       if (trail.length > 1) setTrail(trail.slice(0, -1));
     },
+    /** The page on screen, once loaded. A new object whenever anything in it changes. */
+    listing,
+    /**
+     * True when `listing` shows that a key no longer exists: its place is on
+     * this page, but it isn't listed. A key on another page is false.
+     */
+    isGone: (key: string) =>
+      !!listing &&
+      belongsOnPage(listing, after === null || key > after, key) &&
+      !files.some((f) => f.Key === key),
     /** Makes a folder open on its first page, not the one it was left on. */
     forgetPage: (folderPrefix: string) =>
       setTrails((prev) => ({ ...prev, [`${bucket}/${folderPrefix}`]: FIRST_PAGE })),

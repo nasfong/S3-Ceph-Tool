@@ -350,9 +350,12 @@ export function FileDetailModal({
             description="This file will be permanently deleted. This can't be undone."
             itemCount={1}
             pending={deleting}
+            progress={deleteObject.progress}
             error={deleteObject.error?.message}
             onConfirm={handleDelete}
             onCancel={closeDeleteConfirm}
+            // handleDelete then closes both modals.
+            onDone={deleteObject.skipDoneWait}
           />
 
           <ShareFileModal

@@ -8,7 +8,7 @@ import { getS3Client, readS3Auth, serverTiming } from "@/lib/s3-client";
  * Folders and files per page of a listing (S3 caps this at 1,000). Every folder
  * on a page costs one more S3 request, for its date.
  */
-const PAGE_SIZE = 10;
+const PAGE_SIZE = 50;
 
 const FOLDER_DATE_CONCURRENCY = 8;
 
