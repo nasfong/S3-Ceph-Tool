@@ -3,6 +3,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { LoginForm } from "./components/auth/LoginForm";
+import { useNavigate } from "./components/layout/NavigationProgress";
 import { UserService } from "@/lib/auth/auth";
 import { loadCredentials, saveCredentials } from "@/lib/session";
 import { S3Credentials } from "@/lib/types";
@@ -17,6 +18,7 @@ const readStoredSession = (): StoredSession =>
 
 export default function HomePage() {
   const router = useRouter();
+  const navigate = useNavigate();
   const [showKeyForm, setShowKeyForm] = useState(false);
   // "unknown" on the server: storage can only be read in the browser.
   const session = useSyncExternalStore(noSubscription, readStoredSession, () => "unknown" as const);
@@ -27,10 +29,10 @@ export default function HomePage() {
 
   const handleLoginSuccess = (creds: S3Credentials) => {
     saveCredentials(creds);
-    router.push("/buckets");
+    navigate("/buckets");
   };
 
-  const loginWithKeycloak = () => router.push("/buckets");
+  const loginWithKeycloak = () => navigate("/buckets");
 
   if (session !== "signed-out") {
     return null;

@@ -1,12 +1,13 @@
 # Changes
 
 Keycloak sign-in reworked to match the dashboard (app.web.cloud.sabay.com),
-faster and safer file operations, bounded upload memory, cross-tab cache sync,
-and config moved to `constants/constants.ts`. Builds on the TanStack Query
-refactor of the S3 data layer (`lib/s3-api.ts`) already in this branch.
+faster and safer file operations, paginated folder listings, bounded upload
+memory, cross-tab cache sync, and config moved to `constants/constants.ts`.
+Builds on the TanStack Query refactor of the S3 data layer (`lib/s3-api.ts`)
+already in this branch.
 
 Checked: `tsc --noEmit`, `eslint .`, `next build` all pass;
-`npm audit --omit=dev` reports 0 vulnerabilities.
+`npm audit --omit=dev` reports 1 moderate advisory (see Dependencies).
 
 
 ## Authentication (Keycloak)
@@ -54,6 +55,37 @@ instead of "No S3 account".
 - Create folder and single-file delete update the list instantly
   (optimistic), roll back on error, then refetch. Delete Selected is not
   optimistic (see below).
+- Listing requests are cancelled once nothing on screen needs them (another
+  page or folder was opened). `/api/s3/list` then stops its S3 requests too,
+  folder dates included.
+- Hovering a folder prefetches it only after the pointer rests on it for
+  150 ms, and leaving cancels it. Before, passing over a list prefetched
+  every folder, which held up the one being opened. Opening a folder takes
+  over a prefetch already running.
+
+
+## Pagination
+
+Fixed: a folder with more than 1,000 direct items showed only the first
+1,000, with no notice.
+
+- Listings load one page at a time, with Previous / Next. The page size is
+  `PAGE_SIZE` in `app/api/s3/list/route.ts` (currently 10).
+- Uses S3's continuation tokens: `/api/s3/list` takes `token` and returns
+  `nextToken` (null on the last page). S3 gives no total and no way to skip
+  ahead, so there is no item count and no jumping to a page number.
+- S3 pages by key with folders and files mixed, so folders come first only
+  within each page.
+- Going back up to a folder returns to the page it was left on. Opening a
+  folder from the list, or reloading, starts at page 1.
+- Changing page clears the selection, so Delete Selected never includes rows
+  out of sight. "Select all" covers the current page.
+- When the last page is emptied, the page before it is shown.
+- Tested against the testing Ceph: every page of a 4,983-file folder, with no
+  item missing or repeated.
+
+New: `app/components/files/FilePagination.tsx`. Page state:
+`app/hook/useFileList.ts`.
 
 
 ## Files and folders
@@ -62,19 +94,24 @@ instead of "No S3 account".
   `.keep` placeholders are hidden from listings. Empty folders still show.
 - Fixed: folders created inside a parent with special characters (e.g.
   `my folder/`) were stored under the wrong key and never appeared.
-- Delete Selected (Keycloak sign-in) runs as a gateway job:
-  `s3_deleteBucketObjects` (files and folder prefixes in one call) returns a
-  `jobId`, and `s3_getObjectDeletionJob` is polled (1 s, backing off to 5 s,
-  up to 10 min) until the job completes or fails. The confirm modal shows
-  deleted / total objects while it runs. Rows are not removed up front: when
-  the job ends the listing is refetched, and rows S3 didn't delete stay
-  listed and selected. A job whose end isn't seen (timeout, lost contact)
-  is reported as possibly still running. Polling rules: `lib/deletion-job.ts`.
-- Access-key sessions have no gateway token, so their Delete Selected still
-  uses `/api/s3/delete-folder`: one request for any mix of files and
-  folders, which the server pages through and deletes in `DeleteObjects`
-  batches of 1,000.
-  Fixed: bulk-deleting a selected folder used to delete only its marker,
+- Every file and folder delete runs as a gateway job, for Keycloak and
+  access-key sign-in alike: `s3_deleteBucketObjects` (files and folder
+  prefixes in one call) returns a `jobId`, and `s3_getObjectDeletionJob` is
+  polled (1 s, backing off to 5 s, up to 60 min) until the job completes or
+  fails. Polling rules: `lib/deletion-job.ts`.
+- The gateway calls send the S3 keys, plus the Keycloak token in Keycloak
+  sessions. A tab signed in with access keys never sends a token left over
+  from another sign-in.
+- Delete Selected: the confirm modal shows the job's phase (waiting,
+  preparing, deleting, retrying), objects deleted, percentage and estimated
+  time left. Rows are not removed up front: when the job ends the listing is
+  refetched, and rows S3 didn't delete stay listed and selected. A job whose
+  end isn't seen (timeout, lost contact) is reported as possibly still
+  running.
+- When some objects can't be deleted, the error lists them with S3's reason
+  for each (`DeletionFailureList`). The gateway returns only the first
+  failures, so the list says how many of the total it shows.
+- Fixed: bulk-deleting a selected folder used to delete only its marker,
   leaving its contents.
 - One confirm modal for every delete (`ConfirmDeleteModal`): shows the item
   count, disables Delete while pending, shows errors inline. Replaces
@@ -83,6 +120,14 @@ instead of "No S3 account".
   Folders are deleted by selecting them and using the bulk bar.
 - A folder's date is its newest real file (subfolders included). Markers and
   `.keep` don't count, so an empty folder shows "—".
+
+
+## Navigation
+
+- A loading bar at the top of the screen runs from the click until the new
+  page has its data. Navigate with `useNavigate`
+  (`app/components/layout/NavigationProgress.tsx`) instead of `router.push`,
+  or the bar starts late.
 
 
 ## Uploads (memory)
@@ -124,6 +169,8 @@ Still streamed end to end. The file is never held in memory whole.
 - `next` 16.2.6 → 16.4.6 and `eslint-config-next` 16.2.3 → 16.4.6: fixes 19
   advisories, including 5 critical RCEs.
 - `js-cookie` 3.0.8 fixes GHSA-qjx8-664m-686j.
+- Open: `fast-xml-parser` <= 5.12.0, moderate (denial of service),
+  GHSA-7cfw-w2rf-f3jc. `npm audit fix` fixes it.
 - 8 moderate advisories remain in ESLint dev tooling only (not shipped).
   npm's only fix is downgrading `eslint-config-next` to 15.
 
@@ -140,16 +187,19 @@ Still streamed end to end. The file is never held in memory whole.
 - Behind nginx/ingress: `proxy_request_buffering off;` and a large enough
   `client_max_body_size` for `/api/s3/upload`, or uploads are buffered to
   disk or rejected before reaching the app.
+- Leave nginx's `proxy_ignore_client_abort` off (its default), or cancelled
+  listings keep running on the server.
 
 
 ## Known issues / follow-ups
 
-- Opening a folder with more than 1,000 direct items shows only the first
-  1,000, with no notice (no pagination yet). Proposed: "Load more" with
-  `useInfiniteQuery`.
-- Folder dates cost one extra S3 list request per subfolder, and can be off
-  for folders with more than 1,000 objects. Removing them would make every
-  listing a single request.
+- Next can lead to an empty page and straight back, when all that is left for
+  the last page is a hidden `.keep`. Rare, and nothing is lost.
+- Folder dates cost one extra S3 list request per subfolder on the page, and
+  can be off for folders with more than 1,000 objects (only the first 1,000
+  are checked). Removing them would make every listing a single request.
+- The `/api/s3/delete-folder` and `/api/s3/object` routes are no longer called
+  by the app and could be removed.
 - Create-folder / delete were measured at ~5 s in the browser; not
   reproducible here (SDK ~30 ms, TLS ~20 ms). Use the `Server-Timing` header
   to see whether the time is in S3 or in queueing.

@@ -1,18 +1,18 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
 import { S3Bucket } from "@/lib/types";
 import { useBucketsQuery, useSetBucketAclMutation } from "@/lib/s3-api";
 import { Constants } from "@/constants/constants";
 import { useAuth } from "@/context/AuthProvider";
 import { Breadcrumbs } from "../components/layout/Breadcrumbs";
+import { useNavigate } from "../components/layout/NavigationProgress";
 import { BucketGrid } from "../components/buckets/BucketGrid";
 import { CreateBucketModal } from "../components/buckets/CreateBucketModal";
 import { DeleteBucketModal } from "../components/buckets/DeleteBucketModal";
 
 export default function BucketsPage() {
-  const router = useRouter();
+  const navigate = useNavigate();
   const { credentials } = useAuth();
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [deletingBucket, setDeletingBucket] = useState<S3Bucket | null>(null);
@@ -26,7 +26,7 @@ export default function BucketsPage() {
   const error = aclMutation.error?.message ?? bucketsQuery.error?.message ?? null;
 
   const handleSelectBucket = (bucketName: string) => {
-    router.push(`/buckets/${encodeURIComponent(bucketName)}`);
+    navigate(`/buckets/${encodeURIComponent(bucketName)}`);
   };
 
   const handleBucketAclToggle = (bucketName: string) => {

@@ -1,16 +1,19 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useRouter, useSearchParams, useParams } from "next/navigation";
+import { useSearchParams, useParams } from "next/navigation";
 import { S3Object, SelectionClickInfo } from "@/lib/types";
 import {
   useAclQuery,
   useDeleteObjectsMutation,
   useMarkFolderChanged,
 } from "@/lib/s3-api";
+import { DeletionJobFailedError, type DeletionFailures } from "@/lib/deletion-job";
 import { normalizePrefix, toPagePrefix } from "@/lib/s3-prefix";
 import { Breadcrumbs } from "../../components/layout/Breadcrumbs";
+import { useNavigate } from "../../components/layout/NavigationProgress";
 import { FileTable } from "../../components/files/FileTable";
+import { FilePagination } from "../../components/files/FilePagination";
 import { FileDetailModal } from "../../components/files/FileDetailModal";
 import { UploadModal } from "../../components/files/UploadModal";
 import { CreateFolderModal } from "../../components/files/CreateFolderModal";
@@ -20,6 +23,7 @@ import { ErrorBanner } from "../../components/files/ErrorBanner";
 import { AclBadge } from "../../components/files/AclBadge";
 import { BulkDeleteBar } from "../../components/files/BulkDeleteBar";
 import { ConfirmDeleteModal } from "../../components/common/ConfirmDeleteModal";
+import { DeletionFailureList } from "../../components/common/DeletionFailureList";
 import { SuccessToast } from "../../components/common/SuccessToast";
 import { FolderPlusIcon, UploadIcon } from "../../components/icons/BucketPageIcons";
 
@@ -40,7 +44,7 @@ function keepListed(selected: Set<string>, files: S3Object[]): Set<string> {
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export default function BucketPage() {
-  const router = useRouter();
+  const navigate = useNavigate();
   const params = useParams();
   const searchParams = useSearchParams();
 
@@ -49,10 +53,21 @@ export default function BucketPage() {
   const prefix = toPagePrefix(searchParams.get("prefix"));
 
   const { credentials } = useAuth();
-  const { files, loading, error, setError } = useFileList(bucket, prefix, credentials);
+  const {
+    files,
+    loading,
+    error,
+    setError,
+    page,
+    changingPage,
+    hasNextPage,
+    nextPage,
+    previousPage,
+    forgetPage,
+  } = useFileList(bucket, prefix, credentials);
   // Usually already cached from the buckets page, so this makes no request.
   const { data: acl } = useAclQuery(bucket, credentials);
-  const deleteObjects = useDeleteObjectsMutation(credentials, bucket, prefix);
+  const deleteObjects = useDeleteObjectsMutation(credentials, bucket);
   const markFolderChanged = useMarkFolderChanged(bucket, prefix);
 
   const [selectedFile, setSelectedFile] = useState<S3Object | null>(null);
@@ -60,14 +75,23 @@ export default function BucketPage() {
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [showCreateFolderModal, setShowCreateFolderModal] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
+  /** Listed in the error banner after a delete that only partly worked. */
+  const [deleteFailures, setDeleteFailures] = useState<DeletionFailures | null>(null);
+  // They leave with their error when another folder opens (see useFileList).
+  const [failuresPrefix, setFailuresPrefix] = useState(prefix);
+  if (failuresPrefix !== prefix) {
+    setFailuresPrefix(prefix);
+    setDeleteFailures(null);
+  }
   const [notice, setNotice] = useState<string | null>(null);
   const dismissNotice = useCallback(() => setNotice(null), []);
   // Anchor for shift-click range select — the index of the last row clicked
   // without shift held.
   const lastSelectedIndexRef = useRef<number | null>(null);
 
-  // Only listed rows can be selected. When a refreshed listing drops rows (a
-  // delete here or in another tab), they leave the selection: after Delete
+  // Only listed rows can be selected, so turning the page clears the selection
+  // and a delete never includes rows out of sight. When a refreshed listing
+  // drops rows (a delete here or in another tab), they leave it too: after Delete
   // Selected, what stays selected is what S3 didn't delete. Adjusted during
   // render, React's pattern for state that follows other values.
   const [listedFiles, setListedFiles] = useState(files);
@@ -87,7 +111,26 @@ export default function BucketPage() {
   const handleFolderClick = (folder: S3Object) => {
     const folderPrefix = folder.Key.endsWith("/") ? folder.Key : `${folder.Key}/`;
     const normalized = normalizePrefix(folderPrefix);
-    router.push(`/buckets/${encodeURIComponent(bucket)}?prefix=${encodeURIComponent(normalized)}`);
+    forgetPage(toPagePrefix(normalized));
+    navigate(`/buckets/${encodeURIComponent(bucket)}?prefix=${encodeURIComponent(normalized)}`);
+  };
+
+  const turnPage = (turn: () => void) => {
+    // Cleared now, not when the new rows arrive: until then the bulk bar could
+    // still open a delete of rows that are about to leave the screen.
+    setSelectedKeys(new Set());
+    // An old delete error would hide the new page's own error.
+    dismissError();
+    turn();
+    // The buttons sit below the list; the new page starts at its top.
+    window.scrollTo({ top: 0 });
+  };
+
+  // The new row shows up by itself, unless its place is on another page.
+  const handleFolderCreated = () => {
+    if (page > 1 || hasNextPage) {
+      setNotice("Folder created. Items are listed by name, so it may be on another page.");
+    }
   };
 
   // The delete mutations refresh the listing themselves.
@@ -137,6 +180,11 @@ export default function BucketPage() {
     });
   };
 
+  const dismissError = () => {
+    setError(null);
+    setDeleteFailures(null);
+  };
+
   const cancelDelete = () => {
     setPendingDelete(null);
     deleteObjects.reset();
@@ -145,23 +193,25 @@ export default function BucketPage() {
   const confirmDelete = async () => {
     if (!pendingDelete || deleteObjects.isPending) return;
     const { keys } = pendingDelete;
-    setError(null);
+    dismissError();
     setNotice(null);
     try {
       // Resolves once the deletion has ended and the listing shows what S3
       // now holds; the rows that are gone have left the selection with it.
-      const outcome = await deleteObjects.mutateAsync(keys);
+      const outcome = await deleteObjects.mutateAsync({ keys, prefix });
       setPendingDelete(null);
 
       if (!outcome.finished) {
         // Timed out or lost contact: the job may still be running.
         setError(outcome.message);
-      } else if (outcome.failedObjects > 0) {
-        const { deletedObjects, failedObjects, failureDetail } = outcome;
+      } else if (outcome.failures.failedObjects > 0) {
+        const { deletedObjects, failures, lastError } = outcome;
+        const { failedObjects } = failures;
         setError(
           `Failed to delete ${failedObjects.toLocaleString()} of ${objects(deletedObjects + failedObjects)}` +
-            (failureDetail ? ` — ${failureDetail}` : "")
+            (lastError ? `: ${lastError}` : "")
         );
+        setDeleteFailures(failures);
       } else {
         const { deletedObjects } = outcome;
         setNotice(
@@ -182,7 +232,11 @@ export default function BucketPage() {
   return (
     <>
       {/* Error banner */}
-      {error && <ErrorBanner message={error} onDismiss={() => setError(null)} />}
+      {error && (
+        <ErrorBanner message={error} onDismiss={dismissError}>
+          {deleteFailures && <DeletionFailureList {...deleteFailures} />}
+        </ErrorBanner>
+      )}
 
       {/* Page header */}
       <div className="mb-6">
@@ -220,18 +274,35 @@ export default function BucketPage() {
         </div>
       </div>
 
-      {/* File table */}
-      <FileTable
-        files={files}
-        loading={loading}
-        bucket={bucket}
-        credentials={credentials ?? undefined}
-        selectedKeys={selectedKeys}
-        onToggleSelect={toggleSelectFile}
-        onToggleSelectAll={toggleSelectAll}
-        onFolderClick={handleFolderClick}
-        onFileClick={setSelectedFile}
-      />
+      {/* File table — the old page's rows can't be used while the next loads. */}
+      <div
+        inert={changingPage}
+        aria-busy={changingPage}
+        className={`transition-opacity duration-150 ${changingPage ? "opacity-50" : ""}`}
+      >
+        <FileTable
+          files={files}
+          loading={loading}
+          bucket={bucket}
+          credentials={credentials ?? undefined}
+          selectedKeys={selectedKeys}
+          onToggleSelect={toggleSelectFile}
+          onToggleSelectAll={toggleSelectAll}
+          onFolderClick={handleFolderClick}
+          onFileClick={setSelectedFile}
+        />
+      </div>
+
+      {!loading && (
+        <FilePagination
+          page={page}
+          itemCount={files.length}
+          hasNext={hasNextPage}
+          loading={changingPage}
+          onPrevious={() => turnPage(previousPage)}
+          onNext={() => turnPage(nextPage)}
+        />
+      )}
 
       {/* Bulk delete bar — fixed to the viewport, so reserve room beneath the
           table for it rather than letting it cover the last rows. */}
@@ -263,9 +334,14 @@ export default function BucketPage() {
         pending={deleteObjects.isPending}
         progress={deleteObjects.progress}
         pendingNote={
-          deletesFolder ? "Folders can hold many objects, so this may take a while." : undefined
+          deletesFolder
+            ? "Large folders may take a while. Once deletion has started, it continues on the server even if you close this page."
+            : undefined
         }
         error={deleteObjects.error?.message}
+        failures={
+          deleteObjects.error instanceof DeletionJobFailedError ? deleteObjects.error.failures : null
+        }
         onConfirm={confirmDelete}
         onCancel={cancelDelete}
       />
@@ -300,6 +376,7 @@ export default function BucketPage() {
         prefix={prefix}
         credentials={credentials}
         onClose={() => setShowCreateFolderModal(false)}
+        onCreated={handleFolderCreated}
       />
     </>
   );

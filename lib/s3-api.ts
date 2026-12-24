@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   useMutation,
   useQuery,
@@ -21,7 +21,7 @@ import {
   type DeletionOutcome,
   type DeletionProgress,
 } from "./deletion-job";
-import { S3Bucket, S3Credentials, S3Object } from "./types";
+import { S3Bucket, S3Credentials, S3ListPage, S3Object } from "./types";
 import {
   folderPagePrefix,
   parentPagePrefix,
@@ -39,8 +39,14 @@ export const s3Keys = {
   acl: (bucket: string) => ["acl", bucket] as const,
   /** Every listing in a bucket, any prefix — for dropping a deleted bucket. */
   listAll: (bucket: string) => ["list", bucket] as const,
-  /** `prefix` is the page prefix — build it with the helpers in s3-prefix. */
+  /**
+   * Every page of one folder's listing (not its subfolders'). `prefix` is the
+   * page prefix — build it with the helpers in s3-prefix.
+   */
   list: (bucket: string, prefix: string) => ["list", bucket, prefix] as const,
+  /** One page of it. `token` is null for the first page. */
+  listPage: (bucket: string, prefix: string, token: string | null) =>
+    ["list", bucket, prefix, token] as const,
   presign: (bucket: string, key: string) => ["presign", bucket, key] as const,
 };
 
@@ -64,15 +70,17 @@ type RequestOptions = {
   method?: string;
   json?: unknown;
   fallbackError: string;
+  signal?: AbortSignal;
 };
 
 async function request<T>(
   path: string,
   creds: S3Credentials,
-  { method = "GET", json, fallbackError }: RequestOptions
+  { method = "GET", json, fallbackError, signal }: RequestOptions
 ): Promise<T> {
   const res = await fetch(path, {
     method,
+    signal,
     headers: {
       ...getHeaders(creds),
       ...(json !== undefined && { "Content-Type": "application/json" }),
@@ -84,6 +92,8 @@ async function request<T>(
   });
 
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  // Cancelled halfway through the body: not an empty response.
+  signal?.throwIfAborted();
   if (!res.ok) {
     const message = (data.error as string) || (data.details as string) || fallbackError;
     throw new ApiError(message, res.status, data);
@@ -111,12 +121,19 @@ export function fetchAcl(creds: S3Credentials, bucket: string) {
   });
 }
 
-export async function fetchFileList(creds: S3Credentials, bucket: string, prefix: string) {
-  const qs = new URLSearchParams({ bucket, ...(prefix && { prefix }) });
-  const data = await request<{ files?: S3Object[] }>(`/api/s3/list?${qs}`, creds, {
+export async function fetchFileList(
+  creds: S3Credentials,
+  bucket: string,
+  prefix: string,
+  token: string | null,
+  signal?: AbortSignal
+): Promise<S3ListPage> {
+  const qs = new URLSearchParams({ bucket, ...(prefix && { prefix }), ...(token && { token }) });
+  const data = await request<Partial<S3ListPage>>(`/api/s3/list?${qs}`, creds, {
     fallbackError: "Failed to fetch files",
+    signal,
   });
-  return data.files ?? [];
+  return { files: data.files ?? [], nextToken: data.nextToken ?? null };
 }
 
 async function fetchPresignedGetUrl(creds: S3Credentials, bucket: string, key: string) {
@@ -148,7 +165,7 @@ async function deleteKeys(
     throw new Error(start.message || `The deletion job could not start (status ${start.status})`);
   }
 
-  onProgress({ ...STARTING, phase: "running" });
+  onProgress({ ...STARTING, phase: "waiting" });
   const result = await waitForDeletionJob(start.jobId, {
     fetchJob: (jobId) => fetchObjectDeletionJob(creds, jobId),
     onUpdate: (job) => onProgress(progressOf(job)),
@@ -160,8 +177,9 @@ async function deleteKeys(
 async function deleteObject(creds: S3Credentials, bucket: string, key: string): Promise<void> {
   const outcome = await deleteKeys(creds, bucket, [key]);
   if (!outcome.finished) throw new Error(outcome.message);
-  if (outcome.failedObjects > 0) {
-    throw new Error(outcome.failureDetail ? `Failed to delete file — ${outcome.failureDetail}` : "Failed to delete file");
+  if (outcome.failures.failedObjects > 0) {
+    const reason = outcome.failures.listed[0]?.reason ?? outcome.lastError;
+    throw new Error(reason ? `Failed to delete file: ${reason}` : "Failed to delete file");
   }
 }
 
@@ -191,32 +209,47 @@ export function seedBuckets(qc: QueryClient, buckets: S3Bucket[]) {
 function markFolderChanged(qc: QueryClient, bucket: string, prefix: string) {
   // Other open tabs showing these folders refetch too.
   for (const p of prefixAndAncestors(prefix)) {
-    invalidateEverywhere(qc, s3Keys.list(bucket, p));
+    invalidateEverywhere(qc, s3Keys.list(bucket, p), { exact: false });
   }
 }
 
-type ListSnapshot = { key: QueryKey; previous: S3Object[] | undefined };
+type ListSnapshot = [key: QueryKey, previous: S3ListPage | undefined][];
 
 /**
- * Applies a mutation's expected result to the folder listing right away and
- * returns what to restore if the request fails.
+ * Applies a mutation's expected result to the folder's cached pages right away
+ * and returns what to restore if the request fails.
  */
 async function updateListOptimistically(
   qc: QueryClient,
   bucket: string,
   prefix: string,
-  update: (rows: S3Object[]) => S3Object[]
+  update: (page: S3ListPage, isFirst: boolean) => S3Object[]
 ): Promise<ListSnapshot> {
-  const key = s3Keys.list(bucket, prefix);
+  const queryKey = s3Keys.list(bucket, prefix);
   // A refetch already in flight would land after this and undo it.
-  await qc.cancelQueries({ queryKey: key, exact: true });
-  const previous = qc.getQueryData<S3Object[]>(key);
-  if (previous) qc.setQueryData<S3Object[]>(key, update(previous));
-  return { key, previous };
+  await qc.cancelQueries({ queryKey });
+  const snapshot: ListSnapshot = qc.getQueriesData<S3ListPage>({ queryKey });
+  for (const [key, page] of snapshot) {
+    // The token ends the key (see s3Keys.listPage); the first page has none.
+    if (page) qc.setQueryData<S3ListPage>(key, { ...page, files: update(page, key[3] === null) });
+  }
+  return snapshot;
 }
 
 function rollbackList(qc: QueryClient, snapshot: ListSnapshot | undefined) {
-  if (snapshot?.previous) qc.setQueryData(snapshot.key, snapshot.previous);
+  for (const [key, page] of snapshot ?? []) if (page) qc.setQueryData(key, page);
+}
+
+/**
+ * Whether a new key lands on this page. S3 orders a listing by key, so it does
+ * when it falls between the page's rows, or beyond them at either end of the
+ * folder.
+ */
+function belongsOnPage({ files, nextToken }: S3ListPage, isFirst: boolean, key: string): boolean {
+  return (
+    (isFirst || files.some((r) => r.Key < key)) &&
+    (nextToken === null || files.some((r) => r.Key > key))
+  );
 }
 
 /** A deleted folder's own listing and every listing below it no longer exist. */
@@ -271,31 +304,84 @@ export function useAclQuery(bucket: string, creds: S3Credentials | null) {
 function fileListQueryOptions(
   creds: S3Credentials | null | undefined,
   bucket: string,
-  prefix: string
+  prefix: string,
+  token: string | null
 ) {
   return queryOptions({
-    queryKey: s3Keys.list(bucket, prefix),
-    queryFn: () => fetchFileList(requireCreds(creds), bucket, prefix),
+    queryKey: s3Keys.listPage(bucket, prefix, token),
+    // Using the signal makes React Query cancel the request once nothing on
+    // screen needs it (another page or folder was opened).
+    queryFn: ({ signal }) => fetchFileList(requireCreds(creds), bucket, prefix, token, signal),
   });
 }
 
-export function useFileListQuery(bucket: string, prefix: string, creds: S3Credentials | null) {
+/** One page of a folder's listing; `token` is null for the first page. */
+export function useFileListQuery(
+  bucket: string,
+  prefix: string,
+  token: string | null,
+  creds: S3Credentials | null
+) {
   return useQuery({
-    ...fileListQueryOptions(creds, bucket, prefix),
+    ...fileListQueryOptions(creds, bucket, prefix, token),
     enabled: !!creds && !!bucket,
+    // Turning the page keeps the old rows up until the new ones arrive. Opening
+    // another folder doesn't: its rows would look like that folder's.
+    placeholderData: (previous, previousQuery) =>
+      previousQuery?.queryKey[1] === bucket && previousQuery.queryKey[2] === prefix
+        ? previous
+        : undefined,
   });
 }
+
+/** How long the pointer rests on a folder before its listing is prefetched. */
+const HOVER_DELAY_MS = 150;
 
 /**
- * Warm the cache for a folder before it's opened (e.g. on hover). A no-op when
- * that listing is already cached and fresh, so repeated hovers cost nothing.
+ * Warms the cache with a folder's first page before it's opened. Only for the
+ * folder the pointer rests on: browsers run about 6 requests at a time per
+ * site, so prefetching every folder passed over would hold up the one opened.
+ *
+ * A no-op when that page is already cached and fresh, so repeated hovers cost
+ * nothing.
  */
-export function usePrefetchFolder(bucket: string, creds: S3Credentials | null | undefined) {
+export function usePrefetchFolder(
+  bucket: string,
+  creds: S3Credentials | null | undefined,
+  folderKey: string
+) {
   const qc = useQueryClient();
-  return (folderKey: string) => {
-    if (!creds) return;
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  // The row can disappear under the pointer, which sends no leave event.
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  const options = fileListQueryOptions(creds, bucket, folderPagePrefix(folderKey), null);
+  const load = () => {
+    clearTimeout(timer.current);
     // A prefetch is best-effort: if it fails, opening the folder retries.
-    qc.query(fileListQueryOptions(creds, bucket, folderPagePrefix(folderKey))).catch(() => {});
+    if (creds) qc.query(options).catch(() => {});
+  };
+  const opened = useRef(false);
+
+  return {
+    /** The pointer is on the folder. */
+    onEnter: () => {
+      opened.current = false;
+      clearTimeout(timer.current);
+      timer.current = setTimeout(load, HOVER_DELAY_MS);
+    },
+    /** The pointer left it: stop, unless the folder is being opened. */
+    onLeave: () => {
+      clearTimeout(timer.current);
+      if (opened.current) return;
+      // "inactive": never a listing that is on screen.
+      qc.cancelQueries({ queryKey: options.queryKey, exact: true, type: "inactive" });
+    },
+    /** The folder is being opened: its page takes over this request. */
+    onOpen: () => {
+      opened.current = true;
+      load();
+    },
   };
 }
 
@@ -381,13 +467,14 @@ export function useCreateFolderMutation(
         fallbackError: "Failed to create folder",
       }),
     onMutate: (folderName) =>
-      updateListOptimistically(qc, bucket, prefix, (rows) => {
+      updateListOptimistically(qc, bucket, prefix, (page, isFirst) => {
         // Same key the server writes: encoded parent + encoded name + "/".
         const Key = `${toS3Prefix(prefix)}${encodeURIComponent(folderName)}/`;
-        if (rows.some((r) => r.Key === Key)) return rows;
+        if (page.files.some((r) => r.Key === Key)) return page.files;
+        if (!belongsOnPage(page, isFirst, Key)) return page.files;
         // A new folder is empty, so it has no date (shown as "—").
         const row: S3Object = { Key, Size: 0, LastModified: "", isFolder: true };
-        return sortS3Objects([...rows, row]);
+        return sortS3Objects([...page.files, row]);
       }),
     onError: (_err, _name, snapshot) => rollbackList(qc, snapshot),
     onSettled: () => markFolderChanged(qc, bucket, prefix),
@@ -400,8 +487,8 @@ export function useDeleteObjectMutation(creds: S3Credentials | null, bucket: str
   return useMutation({
     mutationFn: (key: string) => deleteObject(requireCreds(creds), bucket, key),
     onMutate: (key) =>
-      updateListOptimistically(qc, bucket, parentPagePrefix(key), (rows) =>
-        rows.filter((r) => r.Key !== key)
+      updateListOptimistically(qc, bucket, parentPagePrefix(key), ({ files }) =>
+        files.filter((r) => r.Key !== key)
       ),
     onError: (_err, _key, snapshot) => rollbackList(qc, snapshot),
     onSuccess: (_data, key) => qc.removeQueries({ queryKey: s3Keys.presign(bucket, key) }),
@@ -421,23 +508,23 @@ export function useDeleteObjectMutation(creds: S3Credentials | null, bucket: str
  * mutation settles only once that refetch is done, so the rows on screen are
  * what S3 now holds.
  *
+ * `prefix` is passed with the keys, not to the hook: a running mutation picks
+ * up the hook's latest arguments, so going Back to another folder mid-delete
+ * would refresh that folder instead.
+ *
  * Resolves with the outcome (which may report failed objects, or a job whose
  * end wasn't seen). Rejects when the job couldn't start or failed.
  */
-export function useDeleteObjectsMutation(
-  creds: S3Credentials | null,
-  bucket: string,
-  prefix: string
-) {
+export function useDeleteObjectsMutation(creds: S3Credentials | null, bucket: string) {
   const qc = useQueryClient();
   const [progress, setProgress] = useState<DeletionProgress | null>(null);
 
   const mutation = useMutation({
-    mutationFn: (keys: string[]) =>
+    mutationFn: ({ keys }: { keys: string[]; prefix: string }) =>
       deleteKeys(requireCreds(creds), bucket, keys, setProgress),
     // Runs even when the job failed or its end wasn't seen: some of the
     // selection may be gone from S3 by now.
-    onSettled: async (_outcome, _err, keys) => {
+    onSettled: async (_outcome, _err, { keys, prefix }) => {
       // The next delete starts from no progress, not this one's last state.
       setProgress(null);
       for (const key of keys) {
@@ -449,10 +536,10 @@ export function useDeleteObjectsMutation(
         notifyOtherTabs(s3Keys.listAll(bucket), { exact: false });
       }
       markFolderChanged(qc, bucket, prefix);
-      // Wait for the listing on screen to refetch (joining the refetch just
+      // Wait for the page on screen to refetch (joining the refetch just
       // started), so the rows shown match S3 when the mutation settles.
       await qc.refetchQueries(
-        { queryKey: s3Keys.list(bucket, prefix), exact: true, type: "active" },
+        { queryKey: s3Keys.list(bucket, prefix), type: "active" },
         { cancelRefetch: false }
       );
     },

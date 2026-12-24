@@ -20,7 +20,7 @@ export function FileTableHeader({
         <FileTableCheckbox
           checked={isAllSelected}
           onChange={onToggleSelectAll}
-          title={isSomeSelected ? "Some selected" : "Select all"}
+          title={isSomeSelected ? "Some selected" : "Select all on this page"}
         />
       </span>
       <span className="col-span-1">Type</span>

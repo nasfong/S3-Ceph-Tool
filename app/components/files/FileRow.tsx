@@ -26,10 +26,11 @@ export function FileRow({
   onFolderClick, 
   onFileClick,
 }: FileRowProps) {
-  const prefetchFolder = usePrefetchFolder(bucket, credentials);
+  const prefetch = usePrefetchFolder(bucket, credentials, file.Key);
 
   const handleClick = () => {
     if (file.isFolder) {
+      prefetch.onOpen();
       onFolderClick(file);
     } else {
       onFileClick(file);
@@ -61,8 +62,9 @@ export function FileRow({
     return (
       <div
         onClick={handleRowClick}
-        // Load the folder's listing while the pointer is on its way to click.
-        onMouseEnter={() => prefetchFolder(file.Key)}
+        // Load the folder's listing while the pointer rests on it.
+        onMouseEnter={prefetch.onEnter}
+        onMouseLeave={prefetch.onLeave}
         className={`grid grid-cols-12 items-center border-b border-hairline px-4 py-3 transition-all duration-150 cursor-pointer ${isSelected ? "bg-brand-500/10" : "hover:bg-fill-faint"}`}
       >
         <span className="col-span-1 flex items-center">

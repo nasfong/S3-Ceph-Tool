@@ -1,7 +1,13 @@
 "use client";
 
 import { useEffect } from "react";
-import { progressPercent, type DeletionProgress } from "@/lib/deletion-job";
+import {
+  progressText,
+  timeLeftText,
+  type DeletionFailures,
+  type DeletionProgress,
+} from "@/lib/deletion-job";
+import { DeletionFailureList } from "./DeletionFailureList";
 
 type ConfirmDeleteModalProps = {
   open: boolean;
@@ -15,24 +21,19 @@ type ConfirmDeleteModalProps = {
   /** While pending: a line under the progress, e.g. why it may take a while. */
   pendingNote?: string;
   error?: string | null;
+  /** With `error`: the objects that couldn't be deleted. */
+  failures?: DeletionFailures | null;
   onConfirm: () => void;
   onCancel: () => void;
 };
 
 function DeletionProgressPanel({ progress, note }: { progress: DeletionProgress; note?: string }) {
-  const percent = progressPercent(progress);
-  const { totalObjects, deletedObjects, failedObjects } = progress;
-  const label =
-    progress.phase === "starting"
-      ? "Starting deletion…"
-      : totalObjects
-        ? `${deletedObjects.toLocaleString()} of ${totalObjects.toLocaleString()} objects deleted`
-        : "Deleting…";
+  const { percent, secondsLeft, retryReason, failedObjects } = progress;
 
   return (
     <div className="mt-5 text-left" role="status" aria-live="polite">
       <div className="flex items-baseline justify-between gap-3 font-mono text-[11px]">
-        <span className="text-secondary">{label}</span>
+        <span className="text-secondary">{progressText(progress)}</span>
         {percent !== null && <span className="text-accent">{Math.floor(percent)}%</span>}
       </div>
       <div
@@ -44,15 +45,23 @@ function DeletionProgressPanel({ progress, note }: { progress: DeletionProgress;
         aria-valuenow={percent === null ? undefined : Math.floor(percent)}
       >
         {percent === null ? (
-          // Total not known yet: an indeterminate, pulsing bar.
-          <div className="h-full w-full animate-pulse rounded-full bg-linear-to-r from-brand-500/40 via-brand-400/70 to-brand-500/40" />
+          // Nothing deleted yet: an indeterminate, pulsing bar. The keys keep
+          // React from reusing it, which would animate the real bar down from full.
+          <div key="indeterminate" className="h-full w-full animate-pulse rounded-full bg-linear-to-r from-brand-500/40 via-brand-400/70 to-brand-500/40" />
         ) : (
           <div
+            key="determinate"
             className="h-full rounded-full bg-linear-to-r from-brand-500 to-brand-300 transition-all duration-500"
             style={{ width: `${percent}%` }}
           />
         )}
       </div>
+      {secondsLeft !== null && (
+        <p className="mt-2 font-mono text-[11px] text-muted">{timeLeftText(secondsLeft)}</p>
+      )}
+      {retryReason && (
+        <p className="mt-2 text-xs text-warning wrap-anywhere">Temporary error: {retryReason}</p>
+      )}
       {failedObjects > 0 && (
         <p className="mt-2 font-mono text-[11px] text-danger">
           {failedObjects.toLocaleString()} failed so far
@@ -76,17 +85,18 @@ export function ConfirmDeleteModal({
   progress,
   pendingNote,
   error,
+  failures,
   onConfirm,
   onCancel,
 }: ConfirmDeleteModalProps) {
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !pending) {
-        // Keep Escape from also closing a modal underneath.
-        e.stopImmediatePropagation();
-        onCancel();
-      }
+      if (e.key !== "Escape") return;
+      // Keep Escape from also closing a modal underneath. While pending too:
+      // that would unmount this one, and a failed delete would go unreported.
+      e.stopImmediatePropagation();
+      if (!pending) onCancel();
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
@@ -118,8 +128,12 @@ export function ConfirmDeleteModal({
           )}
           {pending && progress && <DeletionProgressPanel progress={progress} note={pendingNote} />}
           {error && (
-            <div className="mt-4 rounded-lg border-l-[3px] border-red-500 bg-red-500/10 px-3 py-2 text-left text-sm text-danger">
+            <div
+              role="alert"
+              className="mt-4 rounded-lg border-l-[3px] border-red-500 bg-red-500/10 px-3 py-2 text-left text-sm text-danger wrap-anywhere"
+            >
               {error}
+              {failures && <DeletionFailureList {...failures} />}
             </div>
           )}
         </div>

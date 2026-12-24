@@ -1,6 +1,7 @@
 import { Constants, SERVICE_CODE_HEADER } from "@/constants/constants";
 import { UserService } from "./auth/auth";
 import { handleApiErrors } from "./auth/session-check";
+import { loadCredentials } from "./session";
 import type { S3Credentials } from "./types";
 
 export type S3UserDetail = {
@@ -114,9 +115,17 @@ export type ObjectDeletionJob = {
   /** s3_ObjectDeletionStatus: PENDING, PROCESSING, COMPLETED, PARTIALLY_FAILED or FAILED. */
   status: string | null;
   bucketName: string | null;
+  /** In a versioned bucket, every version and delete marker counts as one. */
   totalObjects: number | null;
+  /** totalObjects is still being counted, or is Ceph's figure for a whole bucket. */
+  totalIsEstimate: boolean | null;
+  /** Not deleted yet, failed ones included. */
+  remainingObjects: number | null;
+  /** 0 to 100, from confirmed deletions. */
+  progressPercentage: number | null;
   deletedObjects: number | null;
   failedObjects: number | null;
+  /** Only the first failures; failedObjects has the full count. */
   errors: ObjectDeletionJobError[] | null;
   lastError: string | null;
   /** Epoch milliseconds, e.g. 1797823883754. */
@@ -143,6 +152,9 @@ const GET_OBJECT_DELETION_JOB_QUERY = `
       status
       bucketName
       totalObjects
+      totalIsEstimate
+      remainingObjects
+      progressPercentage
       deletedObjects
       failedObjects
       errors {
@@ -166,6 +178,9 @@ const GET_OBJECT_DELETION_JOB_QUERY = `
  * and the S3 keys, in every sign-in mode. Throws on any failure (a network
  * error, a non-2xx, a GraphQL error) with the gateway's message.
  *
+ * A tab signed in with access keys never sends a token: one still stored is
+ * left over from another sign-in, and may be expired or someone else's.
+ *
  * When a token was sent, auth-looking failures first go through the same
  * session check as fetchS3UserDetail. Without one there is no Keycloak
  * session to check, and the error just stands.
@@ -181,6 +196,7 @@ async function s3GatewayRequest<T>(
     "x-s3-access-key": creds.accessKey,
     "x-s3-secret-key": creds.secretKey,
   };
+  if (loadCredentials()) delete headers.Authorization;
   const checkSession = headers.Authorization ? handleApiErrors : async () => {};
 
   const response = await fetch(GRAPHQL_ENDPOINT, {
@@ -192,7 +208,9 @@ async function s3GatewayRequest<T>(
 
   if (!response.ok) {
     if (response.status < 500) await checkSession([{ statusCode: response.status }]);
-    throw new Error(`Gateway returned HTTP ${response.status}`);
+    // A GraphQL server can explain a 4xx/5xx in the body; a proxy's error page can't.
+    const body: { errors?: GraphQLError[] } | null = await response.json().catch(() => null);
+    throw new Error(body?.errors?.[0]?.message || `Gateway returned HTTP ${response.status}`);
   }
 
   const { data, errors }: { data?: T | null; errors?: GraphQLError[] } = await response.json();

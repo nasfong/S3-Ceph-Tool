@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useCallback } from "react";
-import { useRouter } from "next/navigation";
+import { useNavigate } from "./NavigationProgress";
 import {
   BreadcrumbItem,
   buildBreadcrumbs,
@@ -50,7 +50,7 @@ export function Breadcrumbs({
   className = "",
   onNavigate,
 }: BreadcrumbsProps) {
-  const router = useRouter();
+  const navigate = useNavigate();
 
   // Build breadcrumb items memoized to prevent unnecessary recalculations
   const breadcrumbItems = useMemo(
@@ -70,10 +70,10 @@ export function Breadcrumbs({
       if (onNavigate) {
         onNavigate(href);
       } else {
-        router.push(href);
+        navigate(href);
       }
     },
-    [router, onNavigate]
+    [navigate, onNavigate]
   );
 
   // Handle right-click for context menu

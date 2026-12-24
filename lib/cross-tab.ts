@@ -29,10 +29,17 @@ export function notifyOtherTabs(queryKey: QueryKey, { exact = true } = {}): void
   getChannel()?.postMessage({ type: "invalidate", queryKey, exact } satisfies InvalidateMessage);
 }
 
-/** Invalidates `queryKey` (exact match) in this tab and in every other open tab. */
-export function invalidateEverywhere(qc: QueryClient, queryKey: QueryKey): void {
-  qc.invalidateQueries({ queryKey, exact: true });
-  notifyOtherTabs(queryKey);
+/**
+ * Invalidates `queryKey` in this tab and in every other open tab. With
+ * `exact: false`, it also covers every query under it.
+ */
+export function invalidateEverywhere(
+  qc: QueryClient,
+  queryKey: QueryKey,
+  { exact = true } = {}
+): void {
+  qc.invalidateQueries({ queryKey, exact });
+  notifyOtherTabs(queryKey, { exact });
 }
 
 /** Applies other tabs' invalidations to this tab's cache. Returns the unsubscribe. */

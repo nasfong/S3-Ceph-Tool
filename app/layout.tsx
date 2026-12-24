@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 import { ThemeProvider } from "@/context/ThemeProvider";
+import { NavigationProgress } from "./components/layout/NavigationProgress";
 import { QueryProvider } from "./providers";
 
 // Resolves the theme before hydration to avoid a flash of the wrong theme.
@@ -50,7 +51,7 @@ export default function RootLayout({
       <body className="min-h-full flex flex-col" suppressHydrationWarning>
         <ThemeProvider>
           <QueryProvider>
-            {children}
+            <NavigationProgress>{children}</NavigationProgress>
           </QueryProvider>
         </ThemeProvider>
       </body>

@@ -24,6 +24,9 @@ export function jobState(job: { status?: string | null; completedAt?: number | s
     case "COMPLETED":
     case "PARTIALLY_FAILED":
       return "completed";
+    case "PENDING":
+    case "PROCESSING":
+      return "running";
     default:
       return job.completedAt ? "completed" : "running";
   }
@@ -33,34 +36,110 @@ export function jobState(job: { status?: string | null; completedAt?: number | s
 
 /** What the confirm modal shows while a deletion runs. */
 export type DeletionProgress = {
-  /** "starting": asking for a job. "running": objects are being deleted. */
-  phase: "starting" | "running";
-  /** null until the job has counted the objects to delete. */
+  /**
+   * - "starting": asking the gateway for a job.
+   * - "waiting": queued, nothing deleted yet.
+   * - "preparing": counting the objects, nothing deleted yet.
+   * - "deleting": objects are being deleted.
+   * - "retrying": queued again after a temporary error, partly done.
+   */
+  phase: "starting" | "waiting" | "preparing" | "deleting" | "retrying";
+  /** null until the job has a total. */
   totalObjects: number | null;
+  totalIsEstimate: boolean;
   deletedObjects: number;
   failedObjects: number;
+  /** 0–100, or null while there is nothing meaningful to show. */
+  percent: number | null;
+  /** Estimated from the speed so far; null when it can't be told. */
+  secondsLeft: number | null;
+  /** Why the job is retrying, when the gateway says. */
+  retryReason: string | null;
 };
 
 export const STARTING: DeletionProgress = {
   phase: "starting",
   totalObjects: null,
+  totalIsEstimate: false,
   deletedObjects: 0,
   failedObjects: 0,
+  percent: null,
+  secondsLeft: null,
+  retryReason: null,
 };
 
+function phaseOf(job: ObjectDeletionJob): DeletionProgress["phase"] {
+  const deleted = job.deletedObjects ?? 0;
+  if (job.status === "PENDING") return deleted > 0 ? "retrying" : "waiting";
+  if (deleted === 0 && (job.totalIsEstimate || !job.totalObjects)) return "preparing";
+  return "deleting";
+}
+
 export function progressOf(job: ObjectDeletionJob): DeletionProgress {
+  const phase = phaseOf(job);
+  // Until something is deleted the bar pulses: an empty one would look stuck.
+  const showsPercent = !!job.deletedObjects && !!job.totalObjects;
   return {
-    phase: "running",
+    phase,
     totalObjects: job.totalObjects || null,
+    totalIsEstimate: job.totalIsEstimate ?? false,
     deletedObjects: job.deletedObjects ?? 0,
     failedObjects: failedCount(job),
+    percent: showsPercent ? Math.min(100, Math.max(0, job.progressPercentage ?? 0)) : null,
+    secondsLeft: phase === "deleting" ? secondsLeft(job) : null,
+    retryReason: phase === "retrying" ? job.lastError?.trim() || null : null,
   };
 }
 
-/** deletedObjects / totalObjects as 0–100, or null while the total is unknown. */
-export function progressPercent(progress: DeletionProgress): number | null {
-  if (!progress.totalObjects) return null;
-  return Math.min(100, Math.max(0, (progress.deletedObjects / progress.totalObjects) * 100));
+/** Too little has run before this for the speed to mean anything. */
+const MIN_ELAPSED_MS = 5_000;
+
+/**
+ * Time left at the job's average speed. Uses only the gateway's timestamps, so
+ * a wrong clock on the user's machine doesn't matter. null while the total is
+ * an estimate: the answer would keep changing.
+ */
+function secondsLeft(job: ObjectDeletionJob): number | null {
+  const { deletedObjects, remainingObjects, startedAt, updatedAt } = job;
+  if (job.totalIsEstimate || !deletedObjects || remainingObjects == null || !startedAt || !updatedAt) return null;
+
+  const elapsedMs = updatedAt - startedAt;
+  if (elapsedMs < MIN_ELAPSED_MS) return null;
+
+  // remainingObjects includes the failed ones, which are already dealt with.
+  const left = Math.max(0, remainingObjects - (job.failedObjects ?? 0));
+  return left === 0 ? null : (left * elapsedMs) / deletedObjects / 1000;
+}
+
+/** The line above the progress bar. */
+export function progressText(progress: DeletionProgress): string {
+  const { phase, totalObjects, totalIsEstimate, deletedObjects } = progress;
+  const total = totalObjects ? `${totalIsEstimate ? "about " : ""}${objects(totalObjects)}` : null;
+  const counts = total
+    ? `${deletedObjects.toLocaleString()} of ${total} deleted`
+    : `${objects(deletedObjects)} deleted`;
+
+  switch (phase) {
+    case "starting":
+      return "Starting deletion…";
+    case "waiting":
+      return "Waiting to start…";
+    case "preparing":
+      return total ? `Preparing… ${total}` : "Preparing…";
+    case "retrying":
+      return `Retrying… ${counts}`;
+    case "deleting":
+      return counts;
+  }
+}
+
+/** "Less than a minute left", "About 5 min left", "About 1 h 20 min left". */
+export function timeLeftText(seconds: number): string {
+  if (seconds < 60) return "Less than a minute left";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `About ${minutes} min left`;
+  const rest = minutes % 60;
+  return `About ${Math.floor(minutes / 60)} h${rest ? ` ${rest} min` : ""} left`;
 }
 
 function failedCount(job: ObjectDeletionJob): number {
@@ -97,7 +176,7 @@ export type WaitOptions = {
   now?: () => number;
 };
 
-export const DELETION_JOB_TIMEOUT_MS = 10 * 60_000;
+export const DELETION_JOB_TIMEOUT_MS = 60 * 60_000;
 
 /** Polls the job until it completes or fails, time runs out, or it can't be reached. */
 export async function waitForDeletionJob(jobId: string, options: WaitOptions): Promise<JobWaitResult> {
@@ -143,30 +222,60 @@ export async function waitForDeletionJob(jobId: string, options: WaitOptions): P
 
 // ─── Outcome ──────────────────────────────────────────────────────────────────
 
+export type DeletionFailure = { key: string; versionId: string | null; reason: string };
+
+/** The objects a job couldn't delete. */
+export type DeletionFailures = {
+  /** Only the first ones: the gateway doesn't list them all. */
+  listed: DeletionFailure[];
+  /** The full count. */
+  failedObjects: number;
+};
+
 /** How a Delete Selected ended, for the page to report. */
 export type DeletionOutcome =
-  | { finished: true; deletedObjects: number; failedObjects: number; failureDetail: string | null }
+  | { finished: true; deletedObjects: number; failures: DeletionFailures; lastError: string | null }
   /** The job's end wasn't seen (timeout, lost contact); it may still be running. */
   | { finished: false; message: string };
 
-type ErrorLike = Pick<ObjectDeletionJobError, "key" | "message"> & { code?: string | null };
+/** The job stopped with status FAILED. */
+export class DeletionJobFailedError extends Error {
+  failures: DeletionFailures;
 
-/** The first error, and how many more there are; else `lastError`. */
-export function failureDetail(errors: ErrorLike[] | null | undefined, lastError?: string | null): string | null {
-  const first = errors?.find((e) => e.message || e.code);
-  if (!first) return lastError?.trim() || null;
-
-  const reason = first.message || first.code;
-  const more = errors!.length - 1;
-  return `${first.key ? `${first.key}: ` : ""}${reason}${more > 0 ? ` (and ${more} more)` : ""}`;
+  constructor(message: string, failures: DeletionFailures) {
+    super(message);
+    this.name = "DeletionJobFailedError";
+    this.failures = failures;
+  }
 }
+
+/** The gateway's message, with S3's error code when it adds something. */
+function reasonOf({ code, message }: ObjectDeletionJobError): string {
+  const text = message?.trim();
+  if (!text) return code || "No reason given";
+  return code && !text.includes(code) ? `${text} (${code})` : text;
+}
+
+function failuresOf(job: ObjectDeletionJob): DeletionFailures {
+  return {
+    listed: (job.errors ?? []).map((e) => ({
+      key: e.key || "Unknown object",
+      versionId: e.versionId,
+      reason: reasonOf(e),
+    })),
+    failedObjects: failedCount(job),
+  };
+}
+
+const lastErrorOf = (job: ObjectDeletionJob) => job.lastError?.trim() || null;
 
 const objects = (n: number) => `${n.toLocaleString()} object${n === 1 ? "" : "s"}`;
 
 /** "(120 of 4,000 objects deleted so far)", or "" before anything was counted. */
 function soFar(job: ObjectDeletionJob | null): string {
   if (!job?.totalObjects) return "";
-  return ` (${(job.deletedObjects ?? 0).toLocaleString()} of ${objects(job.totalObjects)} deleted so far)`;
+  const about = job.totalIsEstimate ? "about " : "";
+  return ` (${(job.deletedObjects ?? 0).toLocaleString()} of ${about}${objects(job.totalObjects)} deleted so far)`;
 }
 
 const errorMessage = (error: unknown) =>
@@ -180,19 +289,22 @@ export function toOutcome(result: JobWaitResult): DeletionOutcome {
       return {
         finished: true,
         deletedObjects: job.deletedObjects ?? 0,
-        failedObjects: failedCount(job),
-        failureDetail: failureDetail(job.errors, job.lastError),
+        failures: failuresOf(job),
+        lastError: lastErrorOf(job),
       };
     }
     case "failed": {
       const { job } = result;
-      const reason = (failureDetail(job.errors, job.lastError) ?? `status ${job.status}`).replace(/\.+$/, "");
+      const failures = failuresOf(job);
+      // lastError is why the job stopped; single objects' errors come second.
+      const reason = (lastErrorOf(job) ?? failures.listed[0]?.reason ?? "no reason given").replace(/\.+$/, "");
       const deleted = job.deletedObjects ?? 0;
+      const about = job.totalIsEstimate ? "about " : "";
       const partial =
         deleted > 0
-          ? ` ${deleted.toLocaleString()} of ${objects(job.totalObjects ?? deleted)} were deleted before it stopped.`
+          ? ` ${deleted.toLocaleString()} of ${about}${objects(job.totalObjects || deleted)} were deleted before it stopped.`
           : "";
-      throw new Error(`The deletion job failed: ${reason}.${partial}`);
+      throw new DeletionJobFailedError(`The deletion job failed: ${reason}.${partial}`, failures);
     }
     case "timeout":
       return {
